@@ -150,35 +150,84 @@ final class OrderByParser {
 	/**
 	 * Sort an in-memory list of resource arrays according to parsed sort directives.
 	 *
+	 * Selects numeric or lexical comparison once per field across the dataset so
+	 * mixed text values maintain a strict weak ordering, and compares integers
+	 * without floating-point precision loss.
+	 *
 	 * @param list<array<string, mixed>>                                           $records    Records to sort.
 	 * @param list<array{field: string, column: string, direction: 'ASC'|'DESC'}> $directives Parsed sort directives.
 	 * @param string                                                               $tieField   Fallback key for deterministic ordering.
 	 * @return list<array<string, mixed>>
 	 */
 	public static function sortRecords(array $records, array $directives, string $tieField = 'id'): array {
-		usort($records, static function (array $a, array $b) use ($directives, $tieField): int {
+		$numericModes = [];
+
+		foreach ($directives as $d) {
+			$field = $d['field'];
+
+			if (!array_key_exists($field, $numericModes)) {
+				$numericModes[$field] = self::isNumericField($records, $field);
+			}
+		}
+
+		if (!array_key_exists($tieField, $numericModes)) {
+			$numericModes[$tieField] = self::isNumericField($records, $tieField);
+		}
+
+		$tieNumeric = $numericModes[$tieField];
+
+		usort($records, static function (array $a, array $b) use ($directives, $tieField, $numericModes, $tieNumeric): int {
 			foreach ($directives as $d) {
-				$cmp = self::compareValues($a[$d['field']] ?? null, $b[$d['field']] ?? null);
+				$field = $d['field'];
+				$cmp   = self::compareValues($a[$field] ?? null, $b[$field] ?? null, $numericModes[$field]);
 
 				if ($cmp !== 0) {
 					return $d['direction'] === 'DESC' ? -$cmp : $cmp;
 				}
 			}
 
-			return self::compareValues($a[$tieField] ?? null, $b[$tieField] ?? null);
+			return self::compareValues($a[$tieField] ?? null, $b[$tieField] ?? null, $tieNumeric);
 		});
 
 		return $records;
 	}
 
 	/**
-	 * Compare two scalar or nullable field values consistently.
+	 * Determine once per field whether every non-null value in the dataset is an int or float.
 	 *
-	 * @param mixed $a Left value.
-	 * @param mixed $b Right value.
+	 * @param list<array<string, mixed>> $records Dataset records.
+	 * @param string                     $field   Field name to inspect.
+	 * @return bool
+	 */
+	private static function isNumericField(array $records, string $field): bool {
+		$sawValue = false;
+
+		foreach ($records as $record) {
+			$val = $record[$field] ?? null;
+
+			if ($val === null) {
+				continue;
+			}
+
+			$sawValue = true;
+
+			if (!is_int($val) && !is_float($val)) {
+				return false;
+			}
+		}
+
+		return $sawValue;
+	}
+
+	/**
+	 * Compare two scalar or nullable field values consistently using the field's chosen mode.
+	 *
+	 * @param mixed $a       Left value.
+	 * @param mixed $b       Right value.
+	 * @param bool  $numeric True when the field is purely numeric (int/float); false for lexical comparison.
 	 * @return int
 	 */
-	private static function compareValues(mixed $a, mixed $b): int {
+	private static function compareValues(mixed $a, mixed $b, bool $numeric): int {
 		if ($a === $b) {
 			return 0;
 		}
@@ -191,13 +240,70 @@ final class OrderByParser {
 			return 1;
 		}
 
-		if (is_numeric($a) && is_numeric($b)) {
-			return ((float) $a) <=> ((float) $b);
+		if ($numeric && (is_int($a) || is_float($a)) && (is_int($b) || is_float($b))) {
+			return self::compareNumbers($a, $b);
 		}
 
 		$sa = is_scalar($a) ? (string) $a : '';
 		$sb = is_scalar($b) ? (string) $b : '';
 
 		return strcmp($sa, $sb);
+	}
+
+	/**
+	 * Compare two numeric (int or float) values without losing 64-bit integer precision.
+	 *
+	 * @param int|float $a Left number.
+	 * @param int|float $b Right number.
+	 * @return int
+	 */
+	public static function compareNumbers(int|float $a, int|float $b): int {
+		if (is_int($a) && is_int($b)) {
+			return $a <=> $b;
+		}
+
+		if (is_float($a) && is_float($b)) {
+			return $a <=> $b;
+		}
+
+		if (is_int($a) && is_float($b)) {
+			return self::compareIntToFloat($a, $b);
+		}
+
+		return -self::compareIntToFloat((int) $b, (float) $a);
+	}
+
+	/**
+	 * Compare an exact integer against an IEEE-754 float without casting the integer to float.
+	 *
+	 * @param int   $i Integer operand.
+	 * @param float $f Floating-point operand.
+	 * @return int
+	 */
+	private static function compareIntToFloat(int $i, float $f): int {
+		if (is_nan($f)) {
+			return 0;
+		}
+
+		if ($f === INF) {
+			return -1;
+		}
+
+		if ($f === -INF || $f < (float) PHP_INT_MIN) {
+			return 1;
+		}
+
+		if ($f > (float) PHP_INT_MAX || (PHP_INT_SIZE >= 8 && $f === (float) PHP_INT_MAX)) {
+			return -1;
+		}
+
+		$floored = floor($f);
+		$intPart = (int) $floored;
+
+		if ($floored !== $f) {
+			return $i <= $intPart ? -1 : 1;
+		}
+
+		return $i <=> $intPart;
 	}
 }

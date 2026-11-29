@@ -185,13 +185,19 @@ final class CactiRepositoryAndSchemaTest extends TestCase {
 		$GLOBALS['__db_next']['row'] = ['id' => 1, 'username' => 'admin', 'enabled' => 'on', 'locked' => ''];
 		$this->assertTrue($repo->getUserById(1)['enabled'] ?? false);
 
-		// Admin realm inherits Operator (api_tokens.php) and View (api_view.php).
+		// Admin realm inherits Operator (api_tokens.php) and View (api_view.php); core realm 3 includes data_sources.php.
 		$GLOBALS['__db_next']['assoc'] = [['file' => 'api_admin.php', 'realm_id' => 3]];
 		$realms                        = $repo->getUserRealms(1);
 		$this->assertContains('api_admin.php', $realms);
 		$this->assertContains('api_tokens.php', $realms);
 		$this->assertContains('api_view.php', $realms);
 		$this->assertContains('host.php', $realms);
+		$this->assertContains('data_sources.php', $realms);
+
+		// Verify health stats SQL checks top-level JSON $.state and getUserRealms queries group realms.
+		$allSql = implode("\n", array_map(static fn (array $c): string => (string) ($c[1] ?? ''), $GLOBALS['__db_calls']));
+		$this->assertStringContainsString("JSON_EXTRACT(metadata_json, '$.state')", $allSql);
+		$this->assertStringContainsString('user_auth_group_realm', $allSql);
 
 		// Operator realm inherits View (api_view.php) without escalating to Admin.
 		$GLOBALS['__db_next']['assoc'] = [['file' => 'api_tokens.php']];
@@ -207,11 +213,17 @@ final class CactiRepositoryAndSchemaTest extends TestCase {
 		$this->assertNotContains('api_tokens.php', $viewRealms);
 		$this->assertNotContains('api_admin.php', $viewRealms);
 
-		// Policy 1 with listed count 1 => denied; verify ACL methods run cleanly.
+		// Policy 1 with listed count 1 => denied; DB error (false) or unknown policy (0) fails closed.
 		$GLOBALS['__db_next']['cell'] = 1;
 		$this->assertFalse($repo->isDeviceAllowedForUser(1, 5));
 		$this->assertFalse($repo->isGraphAllowedForUser(1, 5));
 		$this->assertFalse($repo->isTreeAllowedForUser(1, 5));
+
+		$GLOBALS['__db_next']['cell'] = false;
+		$this->assertFalse($repo->isDeviceAllowedForUser(1, 5));
+		$GLOBALS['__db_next']['cell'] = 0;
+		$this->assertFalse($repo->isDeviceAllowedForUser(1, 5));
+		$GLOBALS['__db_next']['cell'] = 1;
 
 		// Schema lifecycle methods.
 		$schema = new Schema(false);

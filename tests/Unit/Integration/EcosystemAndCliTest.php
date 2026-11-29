@@ -193,6 +193,18 @@ final class EcosystemAndCliTest extends TestCase {
 			static fn (): int => $now
 		);
 		$this->assertSame('ok', $okChecks[3]['status']);
+		$this->assertStringContainsString('TLS enforcement active', $okChecks[3]['message']);
+
+		// With enabled=false and requireTls=false, message must not claim TLS enforcement is active.
+		$disabledChecks = DoctorChecks::build(
+			static fn (): InMemoryApiRepository => new InMemoryApiRepository(),
+			static fn (): Settings => new Settings(enabled: false, requireTls: false),
+			static fn (): ResourceRegistry => new ResourceRegistry(),
+			static fn (): int => $now
+		);
+		$this->assertSame('ok', $disabledChecks[3]['status']);
+		$this->assertFalse($disabledChecks[3]['details']['require_tls']);
+		$this->assertStringNotContainsString('TLS enforcement active', $disabledChecks[3]['message']);
 	}
 
 	/**
@@ -398,6 +410,10 @@ final class EcosystemAndCliTest extends TestCase {
 		$this->assertSame(250, $settings->rateLimitPerMin);
 		$this->assertSame(['https://a.example', 'https://b.example'], $settings->corsOrigins);
 		$this->assertTrue($settings->requireTls);
+		$this->assertTrue($settings->enabled);
+		$this->assertTrue(Settings::fromRow([])->enabled);
+		$this->assertFalse(Settings::fromRow(['api_enabled' => ''])->enabled);
+		$this->assertFalse(Settings::fromRow(['api_enabled' => false])->enabled);
 		$this->assertCount(10, Settings::form());
 
 		$this->assertCount(4, Schema::tables());

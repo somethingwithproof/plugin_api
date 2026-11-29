@@ -94,19 +94,20 @@ final class ResourceContext {
 			$readMask->validateReadMask($readable, $collection);
 		}
 
-		$totalSize  = count($items);
-		$startIdx   = 0;
-		$contextKey = null;
+		$normalizedReadMask = implode(',', $readMask->paths);
+		$totalSize          = count($items);
+		$startIdx           = 0;
+		$contextKey         = null;
 
 		if ($tokenRaw !== null && $tokenRaw !== '') {
-			$contextKey = PageToken::contextHash($collection, $filterRaw, $orderRaw);
+			$contextKey = PageToken::contextHash($collection, $filterRaw, $orderRaw, $normalizedReadMask);
 			$cursor     = PageToken::decode($tokenRaw, $contextKey, $this->pageTokenSecret);
 			$foundAt    = null;
 
 			foreach ($items as $idx => $item) {
 				$itemId = is_scalar($item['id'] ?? null) ? (string) $item['id'] : (is_string($item['name'] ?? null) ? $item['name'] : '');
 
-				if ($itemId === $cursor->afterId) {
+				if ($cursor->matchesId($itemId)) {
 					$foundAt = $idx + 1;
 
 					break;
@@ -122,7 +123,7 @@ final class ResourceContext {
 		$nextPageToken = '';
 
 		if ($hasMore && $slice !== []) {
-			$contextKey    ??= PageToken::contextHash($collection, $filterRaw, $orderRaw);
+			$contextKey    ??= PageToken::contextHash($collection, $filterRaw, $orderRaw, $normalizedReadMask);
 			$last            = $slice[count($slice) - 1];
 			$lastId          = is_scalar($last['id'] ?? null) ? (string) $last['id'] : (is_string($last['name'] ?? null) ? $last['name'] : '');
 			$nextPageToken   = PageToken::encode($lastId, $contextKey, $this->pageTokenSecret);

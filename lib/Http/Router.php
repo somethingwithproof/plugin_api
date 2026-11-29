@@ -300,12 +300,16 @@ final class Router {
 		$reqHash    = null;
 
 		if ($rawReqId !== null && trim($rawReqId) !== '') {
-			$reqId   = IdempotencyStore::validateRequestId($rawReqId);
-			$body    = $request->jsonBody($this->settings->maxBodyBytes);
-			$reqHash = IdempotencyStore::fingerprint($principal->userId, $request->method, $path, $body);
-			$cached  = $this->idempotency->lookup($reqId, $principal->userId, $request->method, $path, $reqHash, $now);
+			$reqId      = IdempotencyStore::validateRequestId($rawReqId);
+			$body       = $request->jsonBody($this->settings->maxBodyBytes);
+			$effQuery   = $request->query;
+			unset($effQuery['request_id']);
+			$reqHash    = IdempotencyStore::fingerprint($principal->userId, $request->method, $path, $body, $effQuery);
+			$cached     = $this->idempotency->lookup($reqId, $principal->userId, $request->method, $path, $reqHash, $now);
 
 			if ($cached !== null) {
+				$this->assertReplayAuthorized($path, $principal);
+
 				return new Response(
 					$cached['status_code'],
 					$cached['body'],
@@ -326,6 +330,10 @@ final class Router {
 		$response = $this->routePath($path, $request, $ctx);
 
 		if ($reqId !== null && $reqHash !== null && $response->statusCode >= 200 && $response->statusCode < 300) {
+			// Never persist one-time plaintext bearer credentials at rest in the idempotency table.
+			$cacheBody = $response->body ?? [];
+			unset($cacheBody['plainTextToken']);
+
 			$this->idempotency->record(
 				$reqId,
 				$principal->userId,
@@ -333,12 +341,113 @@ final class Router {
 				$path,
 				$reqHash,
 				$response->statusCode,
-				$response->body ?? [],
+				$cacheBody,
 				$now
 			);
 		}
 
 		return $response;
+	}
+
+	/**
+	 * Re-verify the active principal's scope, realm, and object ACL before replaying a cached mutation response.
+	 *
+	 * Prevents a downgraded user or read-only token from replaying a previously cached write response.
+	 *
+	 * @param string    $path      Normalized API path.
+	 * @param Principal $principal Active authenticated caller.
+	 * @return void
+	 * @throws ApiException With 403 PERMISSION_DENIED if the caller no longer has access.
+	 */
+	private function assertReplayAuthorized(string $path, Principal $principal): void {
+		if (!str_starts_with($path, '/v1/')) {
+			throw ApiException::permissionDenied('Caller is not authorized to replay this request.');
+		}
+
+		$relative     = trim(substr($path, 4), '/');
+		$customMethod = null;
+		$colonPos     = strrpos($relative, ':');
+
+		if ($colonPos !== false) {
+			$customMethod = substr($relative, $colonPos + 1);
+			$relative     = substr($relative, 0, $colonPos);
+		}
+
+		$segments   = explode('/', $relative, 6);
+		$collection = $segments[0];
+
+		// Read-only graph :render custom method requires read scope + graphs.php + object ACL.
+		if (
+			$customMethod === 'render'
+			&& ($collection === 'graphs' || (count($segments) === 4 && $collection === 'devices' && $segments[2] === 'graphs'))
+		) {
+			$decision = $principal->checkAccess(Principal::SCOPE_READ, 'graphs.php');
+
+			if (!$decision->isAllowed()) {
+				throw ApiException::permissionDenied($decision->reason() !== '' ? $decision->reason() : 'Permission denied.');
+			}
+
+			if (!$principal->isAdmin) {
+				$graphId = ResourceName::parse('graphs/' . ($collection === 'graphs' ? ($segments[1] ?? '') : $segments[3]))->intId();
+
+				if (!$this->repository->isGraphAllowedForUser($principal->userId, $graphId)) {
+					throw ApiException::permissionDenied(sprintf('User does not have object access to graph "%d".', $graphId));
+				}
+
+				if ($collection === 'devices') {
+					$deviceId = ResourceName::parse('devices/' . $segments[1])->intId();
+
+					if (!$this->repository->isDeviceAllowedForUser($principal->userId, $deviceId)) {
+						throw ApiException::permissionDenied(sprintf('User does not have object access to device "%d".', $deviceId));
+					}
+				}
+			}
+
+			return;
+		}
+
+		$coreWriteRealms = [
+			'sites'      => 'sites.php',
+			'devices'    => 'host.php',
+			'tokens'     => Pages::OPERATOR,
+			'operations' => Pages::VIEW,
+		];
+
+		if (isset($coreWriteRealms[$collection])) {
+			$decision = $principal->checkAccess(Principal::SCOPE_WRITE, $coreWriteRealms[$collection]);
+
+			if (!$decision->isAllowed()) {
+				throw ApiException::permissionDenied($decision->reason() !== '' ? $decision->reason() : 'Permission denied.');
+			}
+
+			if ($collection === 'devices' && count($segments) === 2 && !$principal->isAdmin) {
+				$deviceId = ResourceName::parse('devices/' . $segments[1])->intId();
+
+				if (!$this->repository->isDeviceAllowedForUser($principal->userId, $deviceId)) {
+					throw ApiException::permissionDenied(sprintf('User does not have object access to device "%d".', $deviceId));
+				}
+			}
+
+			return;
+		}
+
+		$extension = $this->extensionRegistry->get($collection);
+
+		if ($extension !== null) {
+			$decision = $principal->checkAccess(Principal::SCOPE_WRITE, $extension->realmWrite);
+
+			if (!$decision->isAllowed()) {
+				throw ApiException::permissionDenied($decision->reason() !== '' ? $decision->reason() : 'Permission denied.');
+			}
+
+			return;
+		}
+
+		$fallback = $principal->checkAccess(Principal::SCOPE_WRITE);
+
+		if (!$fallback->isAllowed()) {
+			throw ApiException::permissionDenied($fallback->reason() !== '' ? $fallback->reason() : 'Permission denied.');
+		}
 	}
 
 	/**

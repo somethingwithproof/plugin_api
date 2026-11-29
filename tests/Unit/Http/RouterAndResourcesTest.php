@@ -58,7 +58,11 @@ final class RouterAndResourcesTest extends TestCase {
 		$this->assertSame(2, $sList->body['totalSize']);
 		$this->assertNotSame('', $sList->body['nextPageToken']);
 
-		$sPage2 = $router->handle(new Request('GET', '/v1/sites', ['page_size' => '1', 'order_by' => 'id asc', 'page_token' => (string) $sList->body['nextPageToken']], $auth), 1700000012);
+		// Reusing page_token with a different read_mask must fail closed (AIP-158 context binding).
+		$sBadMask = $router->handle(new Request('GET', '/v1/sites', ['page_size' => '1', 'order_by' => 'id asc', 'read_mask' => 'id', 'page_token' => (string) $sList->body['nextPageToken']], $auth), 1700000012);
+		$this->assertSame(400, $sBadMask->statusCode);
+
+		$sPage2 = $router->handle(new Request('GET', '/v1/sites', ['page_size' => '1', 'order_by' => 'id asc', 'read_mask' => 'name,id,display_name', 'page_token' => (string) $sList->body['nextPageToken']], $auth), 1700000012);
 		$this->assertSame(200, $sPage2->statusCode);
 		$this->assertSame('', $sPage2->body['nextPageToken']);
 
@@ -251,11 +255,12 @@ final class RouterAndResourcesTest extends TestCase {
 		);
 		$router = new Router($repo, $settings, new ResourceRegistry(), 'secret-key-0123456789abcdef01234567');
 
-		// Preflight OPTIONS emits allowlisted CORS headers.
+		// Preflight OPTIONS emits allowlisted CORS headers including X-CSRF-Token.
 		$opt = $router->handle(new Request('OPTIONS', '/v1/sites', [], ['Origin' => 'https://ops.example.com'], '', '127.0.0.1', true), 1700000010);
 		$this->assertSame(204, $opt->statusCode);
 		$this->assertSame('https://ops.example.com', $opt->resolvedHeaders()['Access-Control-Allow-Origin']);
 		$this->assertSame('true', $opt->resolvedHeaders()['Access-Control-Allow-Credentials']);
+		$this->assertStringContainsString('X-CSRF-Token', $opt->resolvedHeaders()['Access-Control-Allow-Headers']);
 
 		// Non-allowlisted origin receives no Access-Control-Allow-Origin header.
 		$optBad = $router->handle(new Request('OPTIONS', '/v1/sites', [], ['Origin' => 'https://evil.example.net'], '', '127.0.0.1', true), 1700000011);

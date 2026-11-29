@@ -80,9 +80,18 @@ final class DataSourcesResource implements ResourceHandlerInterface {
 		$filter  = FilterParser::parse($request->queryParam('filter') ?? '');
 		$orderBy = OrderByParser::parse($request->queryParam('order_by') ?? '', self::SORT_MAP);
 		$rows    = $ctx->repository->listDataSources($filter, $orderBy);
-		$items   = array_map([self::class, 'serialize'], $rows);
 
-		return Response::ok($ctx->paginate('dataSources', $items, $request, self::READABLE_FIELDS));
+		$visible = [];
+
+		foreach ($rows as $row) {
+			$hostId = is_numeric($row['host_id'] ?? null) ? (int) $row['host_id'] : 0;
+
+			if ($ctx->principal->isAdmin || $hostId <= 0 || $ctx->repository->isDeviceAllowedForUser($ctx->principal->userId, $hostId)) {
+				$visible[] = self::serialize($row);
+			}
+		}
+
+		return Response::ok($ctx->paginate('dataSources', $visible, $request, self::READABLE_FIELDS));
 	}
 
 	/**
@@ -96,6 +105,12 @@ final class DataSourcesResource implements ResourceHandlerInterface {
 
 		if ($row === null) {
 			throw ApiException::notFound(sprintf('Data source "%d" was not found.', $intId), 'cacti.net/DataSource', 'dataSources/' . $intId);
+		}
+
+		$hostId = is_numeric($row['host_id'] ?? null) ? (int) $row['host_id'] : 0;
+
+		if (!$ctx->principal->isAdmin && $hostId > 0 && !$ctx->repository->isDeviceAllowedForUser($ctx->principal->userId, $hostId)) {
+			throw ApiException::permissionDenied(sprintf('User does not have object access to device "%d".', $hostId));
 		}
 
 		$serialized = self::serialize($row);

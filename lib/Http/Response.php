@@ -156,11 +156,11 @@ final class Response {
 		}
 
 		$corsHeaders = [
-			'Access-Control-Allow-Origin'  => $matchedOrigin,
-			'Access-Control-Allow-Methods' => 'GET, POST, PATCH, DELETE, OPTIONS',
-			'Access-Control-Allow-Headers' => 'Authorization, Content-Type, If-Match, Idempotency-Key, Accept',
+			'Access-Control-Allow-Origin'   => $matchedOrigin,
+			'Access-Control-Allow-Methods'  => 'GET, POST, PATCH, DELETE, OPTIONS',
+			'Access-Control-Allow-Headers'  => 'Authorization, Content-Type, If-Match, Idempotency-Key, Accept, X-CSRF-Token',
 			'Access-Control-Expose-Headers' => 'ETag, Retry-After, X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset',
-			'Vary'                         => 'Origin',
+			'Vary'                          => 'Origin',
 		];
 
 		if ($settings->corsAllowCredentials && $matchedOrigin !== '*') {
@@ -210,13 +210,13 @@ final class Response {
 	 * @return void
 	 */
 	public function send(): void {
+		$rendered = $this->renderBody();
+
 		http_response_code($this->statusCode);
 
 		foreach ($this->resolvedHeaders() as $name => $value) {
 			header($name . ': ' . $value, true);
 		}
-
-		$rendered = $this->renderBody();
 
 		if ($rendered !== '') {
 			echo $rendered;

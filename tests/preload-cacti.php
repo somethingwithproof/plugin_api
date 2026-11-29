@@ -23,9 +23,10 @@
  * PHPUnit boots its class/method scopes.
  */
 
-$cactiRoot = rtrim((string) getenv('CACTI_PATH'), '/');
+$rawCactiRoot = rtrim((string) getenv('CACTI_PATH'), '/');
+$cactiRoot    = $rawCactiRoot !== '' ? realpath($rawCactiRoot) : false;
 
-if ($cactiRoot !== '' && is_file($cactiRoot . '/include/cli_check.php')) {
+if (is_string($cactiRoot) && is_file($cactiRoot . '/include/cli_check.php')) {
 	$previousCwd = getcwd();
 	chdir($cactiRoot);
 	require_once $cactiRoot . '/include/cli_check.php';

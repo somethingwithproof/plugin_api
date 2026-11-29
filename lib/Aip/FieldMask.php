@@ -42,6 +42,11 @@ final class FieldMask {
 	private const MAX_PATHS = 64;
 
 	/**
+	 * Maximum raw array entries accepted before deduplication to guard array inputs against DoS.
+	 */
+	private const MAX_RAW_ENTRIES = 1024;
+
+	/**
 	 * Construct a validated FieldMask instance.
 	 *
 	 * @param list<string> $paths Validated field paths.
@@ -70,16 +75,16 @@ final class FieldMask {
 				);
 			}
 
-			$rawParts = explode(',', $raw, self::MAX_PATHS + 2);
+			$rawParts = explode(',', $raw);
 		} else {
-			$rawParts = $raw;
-		}
+			if (count($raw) > self::MAX_RAW_ENTRIES) {
+				throw ApiException::invalidArgument(
+					sprintf('%s exceeds maximum entry count.', $paramName),
+					[['field' => $paramName, 'description' => sprintf('At most %d raw field mask entries are permitted.', self::MAX_RAW_ENTRIES)]]
+				);
+			}
 
-		if (count($rawParts) > self::MAX_PATHS) {
-			throw ApiException::invalidArgument(
-				sprintf('%s exceeds maximum field count.', $paramName),
-				[['field' => $paramName, 'description' => sprintf('At most %d field paths are permitted.', self::MAX_PATHS)]]
-			);
+			$rawParts = $raw;
 		}
 
 		$paths = [];
@@ -107,6 +112,13 @@ final class FieldMask {
 			}
 
 			if (!isset($seen[$trimmed])) {
+				if (count($paths) >= self::MAX_PATHS) {
+					throw ApiException::invalidArgument(
+						sprintf('%s exceeds maximum field count.', $paramName),
+						[['field' => $paramName, 'description' => sprintf('At most %d distinct field paths are permitted.', self::MAX_PATHS)]]
+					);
+				}
+
 				$seen[$trimmed] = true;
 				$paths[]        = $trimmed;
 			}

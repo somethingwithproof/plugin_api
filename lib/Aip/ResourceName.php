@@ -33,12 +33,12 @@ final class ResourceName {
 	/**
 	 * Allowed pattern for single resource identifier segments.
 	 */
-	public const ID_PATTERN = '/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/';
+	public const ID_PATTERN = '/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\z/';
 
 	/**
 	 * Allowed pattern for collection identifier segments.
 	 */
-	public const COLLECTION_PATTERN = '/^[a-z][A-Za-z0-9]{0,63}$/';
+	public const COLLECTION_PATTERN = '/^[a-z][A-Za-z0-9]{0,63}\z/';
 
 	/**
 	 * Core resource collections mapped to their segment pattern definitions.
@@ -167,16 +167,18 @@ final class ResourceName {
 	 * @throws ApiException If the leaf identifier is not a positive integer.
 	 */
 	public function intId(): int {
-		$id  = $this->id;
-		$len = strlen($id);
+		$id     = $this->id;
+		$len    = strlen($id);
+		$max    = (string) PHP_INT_MAX;
+		$maxLen = strlen($max);
 
 		if (
 			$len === 0
-			|| $len > 19
+			|| $len > $maxLen
 			|| $id[0] < '1'
 			|| $id[0] > '9'
-			|| !ctype_digit($id)
-			|| ($len === 19 && $id > '9223372036854775807')
+			|| strspn($id, '0123456789') !== $len
+			|| ($len === $maxLen && $id > $max)
 		) {
 			throw ApiException::invalidArgument(
 				sprintf('Resource identifier "%s" must be a positive integer.', $this->id),

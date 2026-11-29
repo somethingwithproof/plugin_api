@@ -161,6 +161,13 @@ final class AdversarialSecurityTest extends TestCase {
 		$this->assertSame(403, $router->handle(new Request('GET', '/v1/graphs/10', [], ['Authorization' => 'Bearer ' . $viewer['token']]), 1700000013)->statusCode);
 		$this->assertSame(403, $router->handle(new Request('GET', '/v1/trees/1', [], ['Authorization' => 'Bearer ' . $viewer['token']]), 1700000014)->statusCode);
 
+		// User 2 with data_sources.php realm cannot read data sources belonging to a denied device (IDOR blocked).
+		$repo->userRealms[2][] = 'data_sources.php';
+		$dsList                = $router->handle(new Request('GET', '/v1/dataSources', [], ['Authorization' => 'Bearer ' . $viewer['token']]), 1700000014);
+		$this->assertSame(200, $dsList->statusCode);
+		$this->assertSame(0, $dsList->body['totalSize']);
+		$this->assertSame(403, $router->handle(new Request('GET', '/v1/dataSources/20', [], ['Authorization' => 'Bearer ' . $viewer['token']]), 1700000014)->statusCode);
+
 		// User 2 cannot view or revoke User 1's token (IDOR blocked).
 		$adminTokenId = (string) $admin['resource']['id'];
 		$this->assertSame(403, $router->handle(new Request('GET', '/v1/tokens/' . $adminTokenId, [], ['Authorization' => 'Bearer ' . $vWrite['token']]), 1700000015)->statusCode);
@@ -242,5 +249,62 @@ final class AdversarialSecurityTest extends TestCase {
 		$rlResp = $router->handle(new Request('GET', '/v1/sites', [], ['Authorization' => 'Bearer ' . $badTok], '', '203.0.113.10'), 1700000022);
 		$this->assertSame(429, $rlResp->statusCode);
 		$this->assertArrayHasKey('Retry-After', $rlResp->resolvedHeaders());
+	}
+
+	/**
+	 * Verify keyed token creation never persists plaintext secrets in idempotency storage,
+	 * idempotency replay re-checks caller authorization, and query-param changes conflict.
+	 *
+	 * @return void
+	 */
+	public function testIdempotencySecretRedactionReplayAuthAndQueryBinding(): void {
+		$repo      = InMemoryApiRepository::withDefaultFixtures();
+		$tokens    = new TokenService($repo);
+		$writeTok  = $tokens->create(1, 'writer', ['read', 'write', 'admin'], null, [], 1700000000);
+		$readTok   = $tokens->create(1, 'reader', ['read'], null, [], 1700000000);
+		$router    = new Router($repo, new Settings(), new ResourceRegistry(), 'secret-key-0123456789abcdef01234567');
+		$writeAuth = ['Authorization' => 'Bearer ' . $writeTok['token'], 'Content-Type' => 'application/json'];
+		$readAuth  = ['Authorization' => 'Bearer ' . $readTok['token'], 'Content-Type' => 'application/json'];
+
+		// Keyed POST /v1/tokens returns plainTextToken once, never stores it in idempotency table.
+		$tokReqId   = '880e8400-e29b-41d4-a716-446655440001';
+		$tokPayload = json_encode(['display_name' => 'IdemToken', 'scopes' => ['read']], JSON_THROW_ON_ERROR);
+		$t1         = $router->handle(new Request('POST', '/v1/tokens', ['request_id' => $tokReqId], $writeAuth, $tokPayload), 1700000010);
+		$this->assertSame(201, $t1->statusCode);
+		$plain = (string) ($t1->body['plainTextToken'] ?? '');
+		$this->assertStringStartsWith('cacti_pat_', $plain);
+
+		$cachedRec = $repo->getIdempotencyRecord('1:' . $tokReqId, 1700000011);
+		$this->assertNotNull($cachedRec);
+		$this->assertStringNotContainsString($plain, $cachedRec['response_json']);
+		$this->assertStringNotContainsString('plainTextToken', $cachedRec['response_json']);
+
+		// Replay returns 201 without creating a duplicate token and without exposing plaintext secret.
+		$tokenCountBefore = count($repo->tokens);
+		$t2               = $router->handle(new Request('POST', '/v1/tokens', ['request_id' => $tokReqId], $writeAuth, $tokPayload), 1700000012);
+		$this->assertSame(201, $t2->statusCode);
+		$this->assertSame('true', $t2->headers['X-Idempotent-Replay'] ?? null);
+		$this->assertArrayNotHasKey('plainTextToken', $t2->body ?? []);
+		$this->assertSame($tokenCountBefore, count($repo->tokens));
+
+		// Read-only token for the same user cannot replay a cached write response.
+		$siteReqId   = '880e8400-e29b-41d4-a716-446655440002';
+		$sitePayload = json_encode(['display_name' => 'Protected Site'], JSON_THROW_ON_ERROR);
+		$s1          = $router->handle(new Request('POST', '/v1/sites', ['request_id' => $siteReqId], $writeAuth, $sitePayload), 1700000020);
+		$this->assertSame(201, $s1->statusCode);
+
+		$sReplayRo = $router->handle(new Request('POST', '/v1/sites', ['request_id' => $siteReqId], $readAuth, $sitePayload), 1700000021);
+		$this->assertSame(403, $sReplayRo->statusCode);
+		$this->assertSame(ErrorStatus::PERMISSION_DENIED, $sReplayRo->body['error']['status'] ?? null);
+
+		// Changing update_mask query param with the same request_id and body fails closed with 409 ABORTED.
+		$patchReqId   = '880e8400-e29b-41d4-a716-446655440003';
+		$patchPayload = json_encode(['city' => 'Austin', 'country' => 'US'], JSON_THROW_ON_ERROR);
+		$p1           = $router->handle(new Request('PATCH', '/v1/sites/1', ['request_id' => $patchReqId, 'update_mask' => 'city'], $writeAuth, $patchPayload), 1700000030);
+		$this->assertSame(200, $p1->statusCode);
+
+		$p2 = $router->handle(new Request('PATCH', '/v1/sites/1', ['request_id' => $patchReqId, 'update_mask' => 'country'], $writeAuth, $patchPayload), 1700000031);
+		$this->assertSame(409, $p2->statusCode);
+		$this->assertSame(ErrorStatus::ABORTED, $p2->body['error']['status'] ?? null);
 	}
 }

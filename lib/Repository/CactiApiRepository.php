@@ -21,6 +21,7 @@ declare(strict_types=1);
 
 namespace Somethingwithproof\Api\Repository;
 
+use Somethingwithproof\Api\Aip\ApiException;
 use Somethingwithproof\Api\Aip\FilterNode;
 use Somethingwithproof\Api\Aip\OrderByParser;
 use Somethingwithproof\Api\Aip\SqlFilterCompiler;
@@ -513,12 +514,16 @@ final class CactiApiRepository implements ApiRepositoryInterface {
 	 * {@inheritdoc}
 	 */
 	public function revokeToken(string $id, int $now): void {
-		db_execute_prepared(
+		$ok = db_execute_prepared(
 			'UPDATE plugin_api_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL',
 			[$now, $id],
 			true,
 			$this->connection
 		);
+
+		if ($ok === false) {
+			throw ApiException::internal('Failed to persist token revocation.');
+		}
 	}
 
 	/**
@@ -703,15 +708,16 @@ final class CactiApiRepository implements ApiRepositoryInterface {
 			[$now, $now]
 		);
 
-		$opRow = $this->fetchRow(
+		$topStateExpr = "CASE WHEN JSON_VALID(metadata_json) THEN JSON_UNQUOTE(JSON_EXTRACT(metadata_json, '$.state')) END";
+		$opRow        = $this->fetchRow(
 			'SELECT '
 				. 'COALESCE(SUM(CASE WHEN done = 0 THEN 1 ELSE 0 END), 0) AS pending_operations, '
-				. 'COALESCE(SUM(CASE WHEN done = 0 AND updated_at <= created_at AND metadata_json NOT LIKE ? THEN 1 ELSE 0 END), 0) AS operations_pending, '
-				. 'COALESCE(SUM(CASE WHEN done = 0 AND (updated_at > created_at OR metadata_json LIKE ?) THEN 1 ELSE 0 END), 0) AS operations_running, '
+				. 'COALESCE(SUM(CASE WHEN done = 0 AND updated_at <= created_at AND NOT ((' . $topStateExpr . ') <=> ?) THEN 1 ELSE 0 END), 0) AS operations_pending, '
+				. 'COALESCE(SUM(CASE WHEN done = 0 AND (updated_at > created_at OR ((' . $topStateExpr . ') <=> ?)) THEN 1 ELSE 0 END), 0) AS operations_running, '
 				. 'COALESCE(SUM(CASE WHEN done = 1 AND cancelled = 0 AND error_json IS NOT NULL THEN 1 ELSE 0 END), 0) AS operations_failed, '
 				. 'COALESCE(SUM(CASE WHEN done = 0 AND created_at < ? THEN 1 ELSE 0 END), 0) AS stuck_operations '
 				. 'FROM plugin_api_operations',
-			['%"state":"running"%', '%"state":"running"%', $now - 3600]
+			['running', 'running', $now - 3600]
 		);
 
 		$idempotencyKeys = $this->fetchIntCell('SELECT COUNT(*) FROM plugin_api_idempotency WHERE expires_at > ?', [$now]);
@@ -759,8 +765,14 @@ final class CactiApiRepository implements ApiRepositoryInterface {
 		$realms = [];
 
 		$pluginRows = $this->fetchAssoc(
-			'SELECT pr.file FROM plugin_realms AS pr INNER JOIN user_auth_realm AS uar ON uar.realm_id = (pr.id + 100) WHERE uar.user_id = ?',
-			[$userId]
+			'SELECT pr.file FROM plugin_realms AS pr INNER JOIN user_auth_realm AS uar ON uar.realm_id = (pr.id + 100) WHERE uar.user_id = ? '
+				. 'UNION '
+				. 'SELECT pr.file FROM plugin_realms AS pr '
+				. 'INNER JOIN user_auth_group_realm AS uagr ON uagr.realm_id = (pr.id + 100) '
+				. 'INNER JOIN user_auth_group_members AS uagm ON uagm.group_id = uagr.group_id '
+				. 'INNER JOIN user_auth_group AS uag ON uag.id = uagm.group_id '
+				. 'WHERE uagm.user_id = ? AND uag.enabled = \'on\'',
+			[$userId, $userId]
 		);
 
 		foreach ($pluginRows as $row) {
@@ -776,16 +788,21 @@ final class CactiApiRepository implements ApiRepositoryInterface {
 		}
 
 		$coreRealmIds = $this->fetchAssoc(
-			'SELECT realm_id FROM user_auth_realm WHERE user_id = ? AND realm_id < 100',
-			[$userId]
+			'SELECT realm_id FROM user_auth_realm WHERE user_id = ? AND realm_id < 100 '
+				. 'UNION '
+				. 'SELECT uagr.realm_id FROM user_auth_group_realm AS uagr '
+				. 'INNER JOIN user_auth_group_members AS uagm ON uagm.group_id = uagr.group_id '
+				. 'INNER JOIN user_auth_group AS uag ON uag.id = uagm.group_id '
+				. 'WHERE uagm.user_id = ? AND uag.enabled = \'on\' AND uagr.realm_id < 100',
+			[$userId, $userId]
 		);
 
+		// Match Cacti 1.2 core $user_auth_realm_filenames mappings (data_sources.php belongs to realm 3).
 		$coreMap = [
-			3  => ['host.php', 'sites.php', 'pollers.php'],
+			3  => ['host.php', 'sites.php', 'pollers.php', 'data_sources.php'],
 			4  => ['tree.php'],
 			5  => ['graphs.php'],
 			7  => ['graphs.php', 'tree.php'],
-			8  => ['data_sources.php'],
 			15 => ['settings.php', 'plugins.php'],
 		];
 
@@ -845,11 +862,22 @@ final class CactiApiRepository implements ApiRepositoryInterface {
 			return false;
 		}
 
-		$policy = $this->fetchIntCell('SELECT ' . $policyColumn . ' FROM user_auth WHERE id = ?', [$userId]);
-		$listed = $this->fetchIntCell(
+		$policy = $this->fetchNullableIntCell('SELECT ' . $policyColumn . ' FROM user_auth WHERE id = ?', [$userId]);
+
+		if ($policy !== 1 && $policy !== 2) {
+			return false;
+		}
+
+		$listedCount = $this->fetchNullableIntCell(
 			'SELECT COUNT(*) FROM user_auth_perms WHERE user_id = ? AND item_id = ? AND type = ?',
 			[$userId, $itemId, $permType]
-		) > 0;
+		);
+
+		if ($listedCount === null) {
+			return false;
+		}
+
+		$listed = $listedCount > 0;
 
 		// Cacti policy 1 = default allow (perms table contains explicit denials); policy 2 = default deny.
 		return $policy === 2 ? $listed : !$listed;
@@ -916,9 +944,21 @@ final class CactiApiRepository implements ApiRepositoryInterface {
 	 * @return int
 	 */
 	private function fetchIntCell(string $sql, array $params): int {
+		return $this->fetchNullableIntCell($sql, $params) ?? 0;
+	}
+
+	/**
+	 * Fetch a single integer scalar cell, returning null when the query fails or yields a non-numeric value.
+	 *
+	 * @param string                      $sql    Parameterized SQL query.
+	 * @param list<string|int|float|null> $params Bound parameters.
+	 * @return int|null
+	 */
+	private function fetchNullableIntCell(string $sql, array $params): ?int {
+		/** @var mixed $val */
 		$val = db_fetch_cell_prepared($sql, $params, '', true, $this->connection);
 
-		return is_numeric($val) ? (int) $val : 0;
+		return is_numeric($val) ? (int) $val : null;
 	}
 
 	/**

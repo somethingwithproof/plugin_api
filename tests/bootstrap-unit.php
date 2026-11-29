@@ -75,7 +75,7 @@ if (!function_exists('read_config_option')) {
 	 * @return mixed
 	 */
 	function read_config_option($config_name, $force = false) {
-		return $GLOBALS['__api_options'][$config_name] ?? '';
+		return array_key_exists($config_name, $GLOBALS['__api_options']) ? $GLOBALS['__api_options'][$config_name] : null;
 	}
 }
 

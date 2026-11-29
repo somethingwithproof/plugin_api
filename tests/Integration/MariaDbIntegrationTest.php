@@ -127,6 +127,27 @@ final class MariaDbIntegrationTest extends TestCase {
 		$this->assertSame(200, $cancelOp->statusCode);
 		$this->assertTrue($cancelOp->body['done'] ?? false);
 
+		// Verify top-level JSON state matching in MariaDB: nested {"job":{"state":"running"}} counts as pending, not running.
+		$nestedOpId = '990e8400-e29b-41d4-a716-446655440011';
+		$opNow      = time();
+		$repo->createOperation([
+			'id'              => $nestedOpId,
+			'user_id'         => 1,
+			'operation_type'  => 'device.poll',
+			'target_resource' => 'devices/' . $devId,
+			'done'            => false,
+			'cancelled'       => false,
+			'metadata'        => ['job' => ['state' => 'running']],
+			'response'        => null,
+			'error'           => null,
+			'created_at'      => $opNow,
+			'updated_at'      => $opNow,
+		]);
+		$nestedStats = $repo->getHealthStats($opNow);
+		$this->assertSame(1, $nestedStats['operations_pending']);
+		$this->assertSame(0, $nestedStats['operations_running']);
+		$repo->deleteOperation($nestedOpId);
+
 		// Verify 3-tier realm inheritance: a read-only token for admin user 1 (granted default api_admin.php)
 		// receives HTTP 200 on GET /v1/operations instead of 403.
 		$readOnly = $tokens->create(1, 'ci-readonly-pat', ['read'], time() + 3600, [], time());

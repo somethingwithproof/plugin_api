@@ -83,7 +83,7 @@ final class SqlFilterCompiler {
 	 * @param FilterNode|null            $node          Parsed filter AST or null.
 	 * @param list<string>               $allowedFields Allowlisted filterable API field names.
 	 * @return list<array<string, mixed>>
-	 * @throws ApiException If the filter references a non-allowlisted field.
+	 * @throws ApiException If the filter references a non-allowlisted field or invalid operator/operand pair.
 	 */
 	public static function filterRecords(array $records, ?FilterNode $node, array $allowedFields): array {
 		if ($node === null) {
@@ -91,7 +91,7 @@ final class SqlFilterCompiler {
 		}
 
 		$allowedSet = array_fill_keys($allowedFields, true);
-		self::validateFields($node, $allowedSet, 0);
+		self::validateNode($node, $allowedSet, null, 0);
 
 		$out = [];
 
@@ -107,11 +107,14 @@ final class SqlFilterCompiler {
 	/**
 	 * Evaluate a FilterNode AST against an in-memory associative resource array.
 	 *
+	 * Validates the full AST against $allowedFields and operator/operand rules
+	 * before short-circuiting evaluation against the record.
+	 *
 	 * @param FilterNode|null      $node           Parsed filter AST or null.
 	 * @param array<string, mixed> $record         Resource payload map.
 	 * @param list<string>         $allowedFields  Allowlisted filterable API field names.
 	 * @return bool
-	 * @throws ApiException If the filter references a non-allowlisted field.
+	 * @throws ApiException If the filter references a non-allowlisted field or invalid operator/operand pair.
 	 */
 	public static function matchesRecord(?FilterNode $node, array $record, array $allowedFields): bool {
 		if ($node === null) {
@@ -119,21 +122,27 @@ final class SqlFilterCompiler {
 		}
 
 		if (count($allowedFields) > 24) {
-			return self::evaluateNode($node, $record, array_fill_keys($allowedFields, true), null, 0);
+			$allowedSet = array_fill_keys($allowedFields, true);
+			self::validateNode($node, $allowedSet, null, 0);
+
+			return self::evaluateNode($node, $record, $allowedSet, null, 0);
 		}
+
+		self::validateNode($node, null, $allowedFields, 0);
 
 		return self::evaluateNode($node, $record, null, $allowedFields, 0);
 	}
 
 	/**
-	 * Recursively validate every comparison field in an AST against an O(1) allowlist set.
+	 * Recursively validate every comparison field, operator, and null operand in an AST.
 	 *
-	 * @param FilterNode          $node       AST node to validate.
-	 * @param array<string, true> $allowedSet Hash set of permitted API field names.
-	 * @param int                 $depth      Current recursion depth.
+	 * @param FilterNode               $node        AST node to validate.
+	 * @param array<string, true>|null $allowedSet  Prebuilt hash set of permitted API field names.
+	 * @param list<string>|null        $allowedList Small allowlist checked directly without hash allocation.
+	 * @param int                      $depth       Current recursion depth.
 	 * @return void
 	 */
-	private static function validateFields(FilterNode $node, array $allowedSet, int $depth): void {
+	private static function validateNode(FilterNode $node, ?array $allowedSet, ?array $allowedList, int $depth): void {
 		if ($depth > self::MAX_DEPTH) {
 			throw ApiException::invalidArgument(
 				'Filter expression exceeds maximum nesting depth.',
@@ -142,24 +151,44 @@ final class SqlFilterCompiler {
 		}
 
 		if (($node->type === FilterNode::TYPE_AND || $node->type === FilterNode::TYPE_OR) && $node->left !== null && $node->right !== null) {
-			self::validateFields($node->left, $allowedSet, $depth + 1);
-			self::validateFields($node->right, $allowedSet, $depth + 1);
+			self::validateNode($node->left, $allowedSet, $allowedList, $depth + 1);
+			self::validateNode($node->right, $allowedSet, $allowedList, $depth + 1);
 
 			return;
 		}
 
 		if ($node->type === FilterNode::TYPE_NOT && $node->left !== null) {
-			self::validateFields($node->left, $allowedSet, $depth + 1);
+			self::validateNode($node->left, $allowedSet, $allowedList, $depth + 1);
 
 			return;
 		}
 
 		$field = $node->field ?? '';
+		$ok    = $allowedSet !== null
+			? isset($allowedSet[$field])
+			: ($allowedList !== null && in_array($field, $allowedList, true));
 
-		if (!isset($allowedSet[$field])) {
+		if (!$ok) {
 			throw ApiException::invalidArgument(
 				sprintf('Filter field "%s" is not allowed.', $field),
 				[['field' => 'filter', 'description' => sprintf('Field "%s" is not filterable on this resource.', $field)]]
+			);
+		}
+
+		$op    = $node->operator ?? '=';
+		$value = $node->value;
+
+		if ($value === null) {
+			if ($op !== '=' && $op !== '!=') {
+				throw ApiException::invalidArgument(
+					sprintf('Operator "%s" cannot be used with null.', $op),
+					[['field' => 'filter', 'description' => 'Only = and != support null values.']]
+				);
+			}
+		} elseif ($op !== ':' && !isset(self::COMPARISON_OPS[$op])) {
+			throw ApiException::invalidArgument(
+				sprintf('Unsupported filter operator "%s".', $op),
+				[['field' => 'filter', 'description' => 'Operator is not supported.']]
 			);
 		}
 	}
@@ -242,14 +271,13 @@ final class SqlFilterCompiler {
 		}
 
 		if (is_numeric($actual) && is_numeric($target)) {
-			$a = (float) $actual;
-			$b = (float) $target;
+			$cmp = self::compareNumeric($actual, $target);
 
 			return match ($op) {
-				'<'     => $a < $b,
-				'<='    => $a <= $b,
-				'>'     => $a > $b,
-				'>='    => $a >= $b,
+				'<'     => $cmp < 0,
+				'<='    => $cmp <= 0,
+				'>'     => $cmp > 0,
+				'>='    => $cmp >= 0,
 				default => false,
 			};
 		}
@@ -394,9 +422,48 @@ final class SqlFilterCompiler {
 		}
 
 		if (is_numeric($actual) && is_numeric($target)) {
-			return (float) $actual === (float) $target;
+			return self::compareNumeric($actual, $target) === 0;
 		}
 
 		return is_scalar($actual) && (string) $actual === (string) $target;
+	}
+
+	/**
+	 * Compare two numeric values while preserving exact 64-bit integer precision.
+	 *
+	 * @param int|float|string $actual Record numeric value.
+	 * @param int|float|string $target Filter numeric value.
+	 * @return int
+	 */
+	private static function compareNumeric(int|float|string $actual, int|float|string $target): int {
+		return OrderByParser::compareNumbers(self::toExactNumber($actual), self::toExactNumber($target));
+	}
+
+	/**
+	 * Convert a numeric scalar to an exact integer when representable without loss, otherwise float.
+	 *
+	 * @param int|float|string $value Numeric scalar.
+	 * @return int|float
+	 */
+	private static function toExactNumber(int|float|string $value): int|float {
+		if (is_int($value) || is_float($value)) {
+			return $value;
+		}
+
+		$trimmed = trim($value);
+
+		if (preg_match('/^-?(?:0|[1-9][0-9]*)\z/', $trimmed) === 1) {
+			$negative = str_starts_with($trimmed, '-');
+			$digits   = $negative ? substr($trimmed, 1) : $trimmed;
+			$limit    = $negative ? ltrim((string) PHP_INT_MIN, '-') : (string) PHP_INT_MAX;
+			$len      = strlen($digits);
+			$maxLen   = strlen($limit);
+
+			if ($len < $maxLen || ($len === $maxLen && $digits <= $limit)) {
+				return (int) $trimmed;
+			}
+		}
+
+		return (float) $trimmed;
 	}
 }

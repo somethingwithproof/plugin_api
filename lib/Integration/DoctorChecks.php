@@ -406,12 +406,17 @@ final class DoctorChecks {
 			);
 		}
 
+		$tlsSummary = $settings->requireTls
+			? 'TLS enforcement active'
+			: 'API disabled (TLS enforcement inactive)';
+
 		return self::descriptor(
 			'api.security_posture',
 			'REST API TLS, CORS, and Extension Registry Health',
 			'ok',
-			sprintf('TLS enforcement active; %d extension resource(s) registered with 0 faults.', count($registry->all())),
+			sprintf('%s; %d extension resource(s) registered with 0 faults.', $tlsSummary, count($registry->all())),
 			[
+				'enabled'         => $settings->enabled,
 				'require_tls'     => $settings->requireTls,
 				'extension_count' => count($registry->all()),
 				'fault_count'     => 0,

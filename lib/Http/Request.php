@@ -22,6 +22,7 @@ declare(strict_types=1);
 namespace Somethingwithproof\Api\Http;
 
 use Somethingwithproof\Api\Aip\ApiException;
+use Somethingwithproof\Api\Auth\TokenService;
 
 /**
  * Immutable HTTP request value object with strict Content-Type validation
@@ -69,11 +70,15 @@ final class Request {
 	/**
 	 * Build a Request from PHP SAPI superglobals with bounded stdin reading.
 	 *
-	 * @param int $maxBodyBytes Maximum permitted body size in bytes.
+	 * Forwarded TLS headers (X-Forwarded-Proto) are honored only when REMOTE_ADDR
+	 * matches an explicitly configured trusted proxy IP or CIDR block.
+	 *
+	 * @param int          $maxBodyBytes   Maximum permitted body size in bytes.
+	 * @param list<string> $trustedProxies Optional list of trusted reverse-proxy IPs or CIDR blocks.
 	 * @return self
 	 * @throws ApiException If the request body exceeds $maxBodyBytes.
 	 */
-	public static function fromGlobals(int $maxBodyBytes = 1048576): self {
+	public static function fromGlobals(int $maxBodyBytes = 1048576, array $trustedProxies = []): self {
 		$method = strtoupper(is_string($_SERVER['REQUEST_METHOD'] ?? null) ? $_SERVER['REQUEST_METHOD'] : 'GET');
 		$path   = self::extractApiPath($_SERVER);
 
@@ -123,7 +128,8 @@ final class Request {
 
 		$httpsVal = is_string($_SERVER['HTTPS'] ?? null) ? strtolower($_SERVER['HTTPS']) : '';
 		$proto    = strtolower($headers['x-forwarded-proto'] ?? '');
-		$isHttps  = ($httpsVal !== '' && $httpsVal !== 'off') || $proto === 'https';
+		$trusted  = $trustedProxies !== [] && TokenService::ipMatchesAnyCidr($clientIp, $trustedProxies);
+		$isHttps  = ($httpsVal !== '' && $httpsVal !== 'off') || ($trusted && $proto === 'https');
 
 		$sessionUserId = isset($_SESSION['sess_user_id']) && is_numeric($_SESSION['sess_user_id'])
 			? (int) $_SESSION['sess_user_id']

@@ -44,6 +44,11 @@ final class IdempotencyStore {
 	public const DEFAULT_TTL_SECONDS = 86400;
 
 	/**
+	 * Shared JSON nesting depth limit for storing and replaying idempotency responses.
+	 */
+	public const MAX_JSON_DEPTH = 64;
+
+	/**
 	 * Construct an IdempotencyStore backed by an API repository.
 	 *
 	 * @param ApiRepositoryInterface $repository Persistence adapter.
@@ -78,20 +83,28 @@ final class IdempotencyStore {
 	/**
 	 * Compute a deterministic SHA-256 fingerprint of an API mutation request.
 	 *
-	 * @param int                  $userId Authenticated user ID scoping the key.
-	 * @param string               $method HTTP method (POST, PATCH, DELETE).
-	 * @param string               $path   Normalized request path.
-	 * @param array<string, mixed> $body   Decoded JSON body array.
+	 * @param int                   $userId Authenticated user ID scoping the key.
+	 * @param string                $method HTTP method (POST, PATCH, DELETE).
+	 * @param string                $path   Normalized request path.
+	 * @param array<string, mixed>  $body   Decoded JSON body array.
+	 * @param array<string, string> $query  Effective mutation query parameters (excluding request_id).
 	 * @return string 64-character lowercase SHA-256 hex digest.
 	 */
-	public static function fingerprint(int $userId, string $method, string $path, array $body): string {
+	public static function fingerprint(int $userId, string $method, string $path, array $body, array $query = []): string {
 		$canonicalBody = self::sortRecursive($body);
-		$encoded       = json_encode([
+		$payload       = [
 			'u' => $userId,
 			'm' => strtoupper($method),
 			'p' => $path,
 			'b' => $canonicalBody,
-		], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
+		];
+
+		if ($query !== []) {
+			ksort($query, SORT_STRING);
+			$payload['q'] = $query;
+		}
+
+		$encoded = json_encode($payload, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
 
 		return hash('sha256', $encoded);
 	}
@@ -128,7 +141,8 @@ final class IdempotencyStore {
 		}
 
 		try {
-			$decoded = json_decode($existing['response_json'], true, 32, JSON_THROW_ON_ERROR);
+			// json_decode counts the leaf scalar level (+1 relative to json_encode's container depth).
+			$decoded = json_decode($existing['response_json'], true, self::MAX_JSON_DEPTH + 1, JSON_THROW_ON_ERROR);
 		} catch (\JsonException) {
 			throw ApiException::internal('Corrupted idempotency cache record.');
 		}
@@ -163,7 +177,7 @@ final class IdempotencyStore {
 		int $now,
 	): void {
 		$scopedKey = self::scopedKey($userId, $requestId);
-		$json      = json_encode($responseBody, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
+		$json      = json_encode($responseBody, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES, self::MAX_JSON_DEPTH);
 
 		$this->repository->saveIdempotencyRecord(
 			$scopedKey,

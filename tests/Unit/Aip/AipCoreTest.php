@@ -238,4 +238,129 @@ final class AipCoreTest extends TestCase {
 		$this->expectException(ApiException::class);
 		FieldMask::parse('*', 'update_mask');
 	}
+
+	/**
+	 * Verify AIP parser and pagination edge cases: exponent numbers, distinct FieldMask paths,
+	 * exact 64-bit integer sorting/filtering, consistent lexical sorting, PageToken clamping/sizing,
+	 * strict ResourceName end anchoring, and in-memory prepass validation.
+	 *
+	 * @return void
+	 */
+	public function testAipEdgeCasesAndPrecisionInvariants(): void {
+		// ResourceName rejects trailing LF in ID and collection segments.
+		foreach (["plugins/example\n", "plugins\n/example"] as $badNewline) {
+			try {
+				ResourceName::parse($badNewline);
+				$this->fail('Expected trailing LF rejection for resource name.');
+			} catch (ApiException $e) {
+				$this->assertSame(400, $e->errorStatus->httpCode);
+			}
+		}
+
+		// FieldMask applies the 64-path cap to distinct paths after deduplication.
+		$dedup = FieldMask::parse(implode(',', array_fill(0, 65, 'name')), 'read_mask');
+		$this->assertSame(['name'], $dedup->paths);
+		$exactMax = FieldMask::parse(implode(',', array_map(static fn (int $i): string => 'f' . $i, range(0, 63))), 'read_mask');
+		$this->assertCount(64, $exactMax->paths);
+
+		// FilterParser supports exponent notation and rejects exponents without digits.
+		$expAst = FilterParser::parse('total_time >= 1e3 AND ratio < -2.5E-2 AND offset = 1e+2');
+		$this->assertNotNull($expAst);
+		$expCompiled = SqlFilterCompiler::compile($expAst, ['total_time' => 'total_time', 'ratio' => 'ratio', 'offset' => 'offset']);
+		$this->assertSame([1000.0, -0.025, 100.0], $expCompiled['params']);
+		$this->assertTrue(SqlFilterCompiler::matchesRecord($expAst, ['total_time' => 1000, 'ratio' => -0.05, 'offset' => 100], ['total_time', 'ratio', 'offset']));
+
+		foreach (['total_time >= 1e', 'total_time >= 1e+', 'total_time >= 1E-foo'] as $badExp) {
+			try {
+				FilterParser::parse($badExp);
+				$this->fail('Expected malformed exponent rejection for ' . $badExp);
+			} catch (ApiException $e) {
+				$this->assertSame(400, $e->errorStatus->httpCode);
+			}
+		}
+
+		// SqlFilterCompiler validates the full AST before short-circuiting and rejects ordered null comparisons.
+		try {
+			SqlFilterCompiler::matchesRecord(FilterParser::parse('id = 1 OR forbidden_col = 1'), ['id' => 1], ['id']);
+			$this->fail('Expected forbidden_col rejection despite true LHS.');
+		} catch (ApiException $e) {
+			$this->assertSame(400, $e->errorStatus->httpCode);
+		}
+
+		foreach ([
+			static fn () => SqlFilterCompiler::filterRecords([], FilterParser::parse('id > null'), ['id']),
+			static fn () => SqlFilterCompiler::matchesRecord(FilterParser::parse('id > null'), ['id' => 1], ['id']),
+		] as $badNullOp) {
+			try {
+				$badNullOp();
+				$this->fail('Expected ordered null comparison rejection.');
+			} catch (ApiException $e) {
+				$this->assertSame(400, $e->errorStatus->httpCode);
+			}
+		}
+
+		// SqlFilterCompiler keeps 64-bit integer equality and ordering exact.
+		$this->assertFalse(SqlFilterCompiler::matchesRecord(FilterParser::parse('id = 9007199254740993'), ['id' => 9007199254740992], ['id']));
+		$this->assertTrue(SqlFilterCompiler::matchesRecord(FilterParser::parse('id = 9007199254740993'), ['id' => 9007199254740993], ['id']));
+		$this->assertTrue(SqlFilterCompiler::matchesRecord(FilterParser::parse('id > 9007199254740992'), ['id' => 9007199254740993], ['id']));
+		$this->assertFalse(SqlFilterCompiler::matchesRecord(FilterParser::parse('id > 9007199254740992'), ['id' => 9007199254740992], ['id']));
+
+		// OrderByParser selects lexical vs numeric comparison once per field and keeps 64-bit ints exact.
+		$textDirs   = OrderByParser::parse('label asc', ['label' => 'label']);
+		$textSorted = OrderByParser::sortRecords(
+			[
+				['id' => 1, 'label' => '2'],
+				['id' => 2, 'label' => '1x'],
+				['id' => 3, 'label' => '10'],
+			],
+			$textDirs,
+			'id'
+		);
+		$this->assertSame(['10', '1x', '2'], array_column($textSorted, 'label'));
+
+		$bigIntSorted = OrderByParser::sortRecords(
+			[
+				['id' => 9007199254740993, 'group' => 'a'],
+				['id' => 9007199254740992, 'group' => 'a'],
+			],
+			OrderByParser::parse('group asc', ['group' => 'group']),
+			'id'
+		);
+		$this->assertSame([9007199254740992, 9007199254740993], array_column($bigIntSorted, 'id'));
+
+		$mixedNumSorted = OrderByParser::sortRecords(
+			[
+				['id' => 1, 'score' => 9007199254740993],
+				['id' => 2, 'score' => 9007199254740992.0],
+				['id' => 3, 'score' => 1.5],
+				['id' => 4, 'score' => null],
+			],
+			OrderByParser::parse('score asc', ['score' => 'score']),
+			'id'
+		);
+		$this->assertSame([4, 3, 2, 1], array_column($mixedNumSorted, 'id'));
+		$this->assertSame(1, OrderByParser::compareNumbers(9007199254740993, 9007199254740992.0));
+		$this->assertSame(-1, OrderByParser::compareNumbers(1, 1.5));
+		$this->assertSame(1, OrderByParser::compareNumbers(2, 1.5));
+
+		// PageToken clamps default page_size to $max and keeps oversized cursor IDs decodable within 512 bytes.
+		$this->assertSame(10, PageToken::clampPageSize(null, 50, 10));
+		$this->assertSame(10, PageToken::clampPageSize(0, 50, 10));
+		$this->assertSame(5, PageToken::clampPageSize(5, 50, 10));
+		$this->assertSame(10, PageToken::clampPageSize(50, 50, 10));
+
+		$longId    = str_repeat('a', 400);
+		$ctx       = PageToken::contextHash('items', '', 'id asc', 'name,id');
+		$secret    = 'unit-test-secret-key-0123456789abcdef';
+		$longToken = PageToken::encode($longId, $ctx, $secret);
+		$this->assertLessThanOrEqual(512, strlen($longToken));
+		$decodedLong = PageToken::decode($longToken, $ctx, $secret);
+		$this->assertTrue($decodedLong->isHashed);
+		$this->assertTrue($decodedLong->matchesId($longId));
+		$this->assertFalse($decodedLong->matchesId(str_repeat('a', 399)));
+
+		// Different read_mask produces a different context hash.
+		$otherMaskCtx = PageToken::contextHash('items', '', 'id asc', 'id');
+		$this->assertNotSame($ctx, $otherMaskCtx);
+	}
 }

@@ -43,13 +43,29 @@ final class PageToken {
 	/**
 	 * Construct a decoded pagination cursor.
 	 *
-	 * @param string $afterId    Last seen resource ID cursor boundary.
-	 * @param string $contextKey Hash of filter and order_by to prevent cursor reuse across mismatched queries.
+	 * @param string $afterId    Last seen resource ID cursor boundary (or its SHA-256 digest when $isHashed is true).
+	 * @param string $contextKey Hash of query parameters to prevent cursor reuse across mismatched queries.
+	 * @param bool   $isHashed   True when $afterId stores a bounded SHA-256 digest of an oversized cursor ID.
 	 */
 	public function __construct(
 		public readonly string $afterId,
 		public readonly string $contextKey,
+		public readonly bool $isHashed = false,
 	) {
+	}
+
+	/**
+	 * Return true when a candidate item identifier matches this cursor boundary.
+	 *
+	 * @param string $itemId Serialized item identifier.
+	 * @return bool
+	 */
+	public function matchesId(string $itemId): bool {
+		if ($this->isHashed) {
+			return hash_equals($this->afterId, hash('sha256', $itemId));
+		}
+
+		return $this->afterId === $itemId;
 	}
 
 	/**
@@ -62,8 +78,10 @@ final class PageToken {
 	 * @throws ApiException If page_size is negative or non-numeric.
 	 */
 	public static function clampPageSize(int|string|null $raw, int $default = self::DEFAULT_PAGE_SIZE, int $max = self::MAX_PAGE_SIZE): int {
+		$effectiveDefault = min($max, $default);
+
 		if ($raw === null || $raw === '') {
-			return $default;
+			return $effectiveDefault;
 		}
 
 		if (is_string($raw) && preg_match('/^-?[0-9]+$/', trim($raw)) !== 1) {
@@ -83,26 +101,31 @@ final class PageToken {
 		}
 
 		if ($size === 0) {
-			return $default;
+			return $effectiveDefault;
 		}
 
 		return min($max, $size);
 	}
 
 	/**
-	 * Compute a deterministic context hash binding filter and order_by to a page token.
+	 * Compute a deterministic context hash binding filter, order_by, and read_mask to a page token.
 	 *
 	 * @param string $collection Collection identifier.
 	 * @param string $filter     Raw AIP-160 filter expression.
 	 * @param string $orderBy    Raw AIP-132 order_by expression.
+	 * @param string $readMask   Normalized AIP-161 read_mask paths.
 	 * @return string
 	 */
-	public static function contextHash(string $collection, string $filter, string $orderBy): string {
-		return hash('sha256', $collection . "\0" . $filter . "\0" . $orderBy);
+	public static function contextHash(string $collection, string $filter, string $orderBy, string $readMask = ''): string {
+		return hash('sha256', $collection . "\0" . $filter . "\0" . $orderBy . "\0" . $readMask);
 	}
 
 	/**
 	 * Encode and HMAC-sign a pagination cursor as an opaque base64url token.
+	 *
+	 * Automatically switches to a bounded SHA-256 cursor digest when the literal
+	 * cursor ID would expand beyond MAX_TOKEN_LENGTH after JSON escaping and
+	 * base64url encoding, guaranteeing decode() always accepts every issued token.
 	 *
 	 * @param string $afterId    Last returned item identifier.
 	 * @param string $contextKey Context hash from contextHash().
@@ -110,10 +133,19 @@ final class PageToken {
 	 * @return string
 	 */
 	public static function encode(string $afterId, string $contextKey, string $secret): string {
-		$payload = json_encode(['a' => $afterId, 'c' => substr($contextKey, 0, 16)], JSON_THROW_ON_ERROR);
-		$sig     = hash_hmac('sha256', $payload, $secret, true);
+		$ctxPrefix = substr($contextKey, 0, 16);
+		$payload   = json_encode(['a' => $afterId, 'c' => $ctxPrefix], JSON_THROW_ON_ERROR);
+		$encoded   = self::base64UrlEncode($payload);
 
-		return self::base64UrlEncode($payload) . '.' . self::base64UrlEncode($sig);
+		// 44 bytes reserved for "." separator + 43-char base64url SHA-256 HMAC.
+		if (strlen($encoded) + 44 > self::MAX_TOKEN_LENGTH) {
+			$payload = json_encode(['h' => hash('sha256', $afterId), 'c' => $ctxPrefix], JSON_THROW_ON_ERROR);
+			$encoded = self::base64UrlEncode($payload);
+		}
+
+		$sig = hash_hmac('sha256', $payload, $secret, true);
+
+		return $encoded . '.' . self::base64UrlEncode($sig);
 	}
 
 	/**
@@ -170,23 +202,44 @@ final class PageToken {
 			);
 		}
 
-		if (!is_array($decoded) || !is_string($decoded['a'] ?? null) || !is_string($decoded['c'] ?? null)) {
+		if (!is_array($decoded) || !is_string($decoded['c'] ?? null)) {
 			throw ApiException::invalidArgument(
 				'Invalid page_token.',
 				[['field' => 'page_token', 'description' => 'Token payload is incomplete.']]
 			);
 		}
 
+		$hasLiteral = is_string($decoded['a'] ?? null);
+		$hasHashed  = is_string($decoded['h'] ?? null);
+
+		if (!$hasLiteral && !$hasHashed) {
+			throw ApiException::invalidArgument(
+				'Invalid page_token.',
+				[['field' => 'page_token', 'description' => 'Token payload is incomplete.']]
+			);
+		}
+
+		$ctxVal      = $decoded['c'];
 		$expectedCtx = substr($contextKey, 0, 16);
 
-		if (!hash_equals($expectedCtx, $decoded['c'])) {
+		if (!hash_equals($expectedCtx, $ctxVal)) {
 			throw ApiException::invalidArgument(
-				'page_token does not match the current filter or order_by parameters.',
+				'page_token does not match the current filter, order_by, or read_mask parameters.',
 				[['field' => 'page_token', 'description' => 'Cursor context mismatch.']]
 			);
 		}
 
-		return new self($decoded['a'], $decoded['c']);
+		if ($hasHashed) {
+			/** @var string $hashVal */
+			$hashVal = $decoded['h'];
+
+			return new self($hashVal, $ctxVal, true);
+		}
+
+		/** @var string $afterVal */
+		$afterVal = $decoded['a'];
+
+		return new self($afterVal, $ctxVal, false);
 	}
 
 	/**

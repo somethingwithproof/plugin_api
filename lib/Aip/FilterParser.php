@@ -339,6 +339,25 @@ final class FilterParser {
 					$i += strspn($input, self::DIGIT_CHARS, $i);
 				}
 
+				if ($i < $len && ($input[$i] === 'e' || $input[$i] === 'E')) {
+					$i++;
+
+					if ($i < $len && ($input[$i] === '+' || $input[$i] === '-')) {
+						$i++;
+					}
+
+					$expDigits = strspn($input, self::DIGIT_CHARS, $i);
+
+					if ($expDigits === 0) {
+						throw ApiException::invalidArgument(
+							'Malformed numeric exponent in filter expression.',
+							[['field' => 'filter', 'description' => 'Exponent must contain at least one digit.']]
+						);
+					}
+
+					$i += $expDigits;
+				}
+
 				$types[]  = self::TOK_NUMBER;
 				$values[] = substr($input, $start, $i - $start);
 				$count++;
@@ -491,7 +510,11 @@ final class FilterParser {
 		}
 
 		if ($type === self::TOK_NUMBER) {
-			return str_contains($value, '.') ? (float) $value : (int) $value;
+			if (str_contains($value, '.') || str_contains($value, 'e') || str_contains($value, 'E')) {
+				return (float) $value;
+			}
+
+			return (int) $value;
 		}
 
 		if ($type === self::TOK_IDENT) {

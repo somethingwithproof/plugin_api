@@ -56,6 +56,30 @@ final class ConcurrencyAndIdempotencyTest extends TestCase {
 		$this->assertTrue(Etag::matches($tag1, '"other", ' . $tag2));
 		$this->assertTrue(Etag::matches($tag1, '*'));
 		$this->assertFalse(Etag::matches($tag1, '"stale-etag"'));
+		$this->assertFalse(Etag::matches('"abc"', '"abc,other"'));
+
+		// HTTP If-Match enforces RFC 9110 strong comparison and complete entity-tag splitting.
+		$this->assertTrue(Etag::matchesIfMatch($tag1, $tag2));
+		$this->assertTrue(Etag::matchesIfMatch($tag1, '*'));
+		$this->assertTrue(Etag::matchesIfMatch($tag1, '"other", ' . $tag2));
+		$this->assertFalse(Etag::matchesIfMatch($tag1, 'W/' . $tag2));
+		$this->assertFalse(Etag::matchesIfMatch('"abc"', '"abc,other"'));
+		$this->assertFalse(Etag::matchesIfMatch('"abc"', '"abc"trailing, "other"'));
+		$this->assertFalse(Etag::matchesIfMatch('"abc"', '"unterminated'));
+		$this->assertTrue(Etag::matchesIfMatch('"abc"', 'unquoted, "abc"'));
+		$this->assertTrue(Etag::matchesIfMatch('"abc"', str_repeat('"a,b,c",', 10) . '"abc"'));
+		$this->assertFalse(Etag::matchesIfMatch('"abc"', str_repeat('"nope",', 32) . '"abc"'));
+
+		// Weak If-Match header must fail assertMatch with 409 ABORTED while weak body etag still works.
+		Etag::assertMatch($tag1, null, 'W/' . $tag2, 'devices/1');
+
+		try {
+			Etag::assertMatch($tag1, 'W/' . $tag2, null, 'devices/1');
+			$this->fail('Expected weak If-Match header to throw 409 ABORTED');
+		} catch (ApiException $e) {
+			$this->assertSame(409, $e->errorStatus->httpCode);
+			$this->assertSame(ErrorStatus::ABORTED, $e->errorStatus->status);
+		}
 
 		// Concurrent modification check must reject stale ETag with 409 ABORTED.
 		try {
@@ -124,6 +148,30 @@ final class ConcurrencyAndIdempotencyTest extends TestCase {
 		$this->assertSame(409, $r3->statusCode);
 		$this->assertSame(ErrorStatus::ABORTED, $r3->body['error']['status'] ?? null);
 		$this->assertSame($initialCount + 1, count($repo->sites));
+	}
+
+	/**
+	 * Verify IdempotencyStore decodes deeply nested responses up to the shared writer depth limit.
+	 *
+	 * @return void
+	 */
+	public function testIdempotencyDeepPayloadRoundTrip(): void {
+		$repo  = new InMemoryApiRepository();
+		$store = new IdempotencyStore($repo);
+		$reqId = '660e8400-e29b-41d4-a716-446655440000';
+		$hash  = IdempotencyStore::fingerprint(1, 'POST', '/v1/sites', ['display_name' => 'Deep']);
+
+		$nested = ['leaf' => 'ok'];
+
+		for ($i = 0; $i < 40; $i++) {
+			$nested = ['level' => $nested];
+		}
+
+		$store->record($reqId, 1, 'POST', '/v1/sites', $hash, 201, $nested, 1700000000);
+		$replayed = $store->lookup($reqId, 1, 'POST', '/v1/sites', $hash, 1700000010);
+		$this->assertNotNull($replayed);
+		$this->assertSame(201, $replayed['status_code']);
+		$this->assertSame($nested, $replayed['body']);
 	}
 
 	/**

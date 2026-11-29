@@ -354,13 +354,24 @@ final class CoverageBoostTest extends TestCase {
 		$_SESSION = ['sess_user_id' => 1];
 
 		try {
+			// Untrusted REMOTE_ADDR cannot spoof TLS via X-Forwarded-Proto.
 			$req = Request::fromGlobals(1024);
 			$this->assertSame('GET', $req->method);
 			$this->assertSame('/v1/devices', $req->path);
 			$this->assertSame('10', $req->queryParam('page_size'));
-			$this->assertTrue($req->isHttps);
+			$this->assertFalse($req->isHttps);
 			$this->assertSame('10.1.2.3', $req->clientIp);
 			$this->assertSame(1, $req->sessionUserId);
+
+			// Trusted proxy CIDR honors X-Forwarded-Proto: https.
+			$trustedReq = Request::fromGlobals(1024, ['10.0.0.0/8']);
+			$this->assertTrue($trustedReq->isHttps);
+
+			// Direct HTTPS server variable is always honored.
+			$_SERVER['HTTPS'] = 'on';
+			$directTlsReq     = Request::fromGlobals(1024);
+			$this->assertTrue($directTlsReq->isHttps);
+			unset($_SERVER['HTTPS']);
 
 			$_SERVER['CONTENT_LENGTH'] = '2048';
 

@@ -64,12 +64,14 @@ final class Etag {
 	}
 
 	/**
-	 * Return true when a candidate If-Match or body etag matches the current ETag.
+	 * Return true when a candidate body etag (or entity-tag list) matches the current ETag.
 	 *
-	 * Supports comma-separated If-Match lists and wildcard "*".
+	 * Supports comma-separated quoted entity-tag lists, single unquoted body ETags,
+	 * weak ETags for body comparison, and standalone wildcard "*". Commas inside
+	 * quoted entity-tags are treated as part of the opaque tag, not list separators.
 	 *
 	 * @param string $expected Current canonical ETag for the resource.
-	 * @param string $provided Client-provided If-Match header or body etag value.
+	 * @param string $provided Client-provided ETag value.
 	 * @return bool
 	 */
 	public static function matches(string $expected, string $provided): bool {
@@ -84,13 +86,67 @@ final class Etag {
 		}
 
 		$normExpected = self::normalize($expected);
-		$candidates   = explode(',', $trimmed, self::MAX_IF_MATCH_TAGS + 1);
-		$limit        = min(count($candidates), self::MAX_IF_MATCH_TAGS);
 
-		for ($i = 0; $i < $limit; $i++) {
-			$normCandidate = self::normalize($candidates[$i]);
+		if ($normExpected === '') {
+			return false;
+		}
 
-			if ($normCandidate !== '' && hash_equals($normExpected, $normCandidate)) {
+		if (str_starts_with($trimmed, '"') || str_starts_with($trimmed, 'W/"')) {
+			foreach (self::parseEntityTags($trimmed) as $tag) {
+				$normCandidate = self::normalize($tag);
+
+				if ($normCandidate !== '' && hash_equals($normExpected, $normCandidate)) {
+					return true;
+				}
+			}
+
+			return false;
+		}
+
+		$normCandidate = self::normalize($trimmed);
+
+		return $normCandidate !== '' && hash_equals($normExpected, $normCandidate);
+	}
+
+	/**
+	 * Return true when an HTTP If-Match header satisfies RFC 9110 strong comparison.
+	 *
+	 * Accepts standalone wildcard "*" or a comma-separated list of complete quoted
+	 * entity-tags where at least one strong (non-W/) tag matches the strong expected
+	 * ETag. Rejects weak candidates, unquoted values, and commas inside quoted tags
+	 * being split into fragments.
+	 *
+	 * @param string $expected Current canonical strong ETag for the resource.
+	 * @param string $ifMatch  Raw HTTP If-Match header value.
+	 * @return bool
+	 */
+	public static function matchesIfMatch(string $expected, string $ifMatch): bool {
+		$trimmed = trim($ifMatch);
+
+		if ($trimmed === '') {
+			return false;
+		}
+
+		if ($trimmed === '*') {
+			return true;
+		}
+
+		$expectedTag = trim($expected);
+
+		if ($expectedTag === '' || str_starts_with($expectedTag, 'W/')) {
+			return false;
+		}
+
+		if (!str_starts_with($expectedTag, '"') || !str_ends_with($expectedTag, '"') || strlen($expectedTag) < 2) {
+			$expectedTag = '"' . trim($expectedTag, '"') . '"';
+		}
+
+		foreach (self::parseEntityTags($trimmed) as $tag) {
+			if (str_starts_with($tag, 'W/')) {
+				continue;
+			}
+
+			if (hash_equals($expectedTag, $tag)) {
 				return true;
 			}
 		}
@@ -101,6 +157,9 @@ final class Etag {
 	/**
 	 * Assert optimistic concurrency when either If-Match header or body etag is supplied.
 	 *
+	 * HTTP If-Match headers are evaluated using RFC 9110 strong comparison, while
+	 * body etag fields use body ETag matching.
+	 *
 	 * @param string      $currentEtag  Current computed ETag of the stored resource.
 	 * @param string|null $ifMatch      Optional HTTP If-Match header value.
 	 * @param string|null $bodyEtag     Optional etag field from the request body.
@@ -109,24 +168,104 @@ final class Etag {
 	 * @throws ApiException With 409 ABORTED when the supplied ETag does not match current state.
 	 */
 	public static function assertMatch(string $currentEtag, ?string $ifMatch, ?string $bodyEtag, string $resourceName): void {
-		$candidate = null;
-
 		if ($ifMatch !== null && trim($ifMatch) !== '') {
-			$candidate = $ifMatch;
-		} elseif ($bodyEtag !== null && trim($bodyEtag) !== '') {
-			$candidate = $bodyEtag;
-		}
+			if (!self::matchesIfMatch($currentEtag, $ifMatch)) {
+				throw ApiException::aborted(
+					sprintf('ETag mismatch for resource "%s". Reload the resource and retry.', $resourceName),
+					[ErrorStatus::resourceInfoDetail('cacti.net/Resource', $resourceName, 'Optimistic concurrency check failed (ETag mismatch).')]
+				);
+			}
 
-		if ($candidate === null) {
 			return;
 		}
 
-		if (!self::matches($currentEtag, $candidate)) {
-			throw ApiException::aborted(
-				sprintf('ETag mismatch for resource "%s". Reload the resource and retry.', $resourceName),
-				[ErrorStatus::resourceInfoDetail('cacti.net/Resource', $resourceName, 'Optimistic concurrency check failed (ETag mismatch).')]
-			);
+		if ($bodyEtag !== null && trim($bodyEtag) !== '') {
+			if (!self::matches($currentEtag, $bodyEtag)) {
+				throw ApiException::aborted(
+					sprintf('ETag mismatch for resource "%s". Reload the resource and retry.', $resourceName),
+					[ErrorStatus::resourceInfoDetail('cacti.net/Resource', $resourceName, 'Optimistic concurrency check failed (ETag mismatch).')]
+				);
+			}
 		}
+	}
+
+	/**
+	 * Parse complete RFC 9110 entity-tags from a comma-separated header value,
+	 * splitting only at commas outside quoted opaque-tags and capping complete tags
+	 * at MAX_IF_MATCH_TAGS.
+	 *
+	 * @param string $header Trimmed entity-tag list header value.
+	 * @return list<string>
+	 */
+	private static function parseEntityTags(string $header): array {
+		$tags  = [];
+		$len   = strlen($header);
+		$pos   = 0;
+		$count = 0;
+
+		while ($pos < $len && $count < self::MAX_IF_MATCH_TAGS) {
+			while ($pos < $len && ($header[$pos] === ' ' || $header[$pos] === "\t" || $header[$pos] === ',')) {
+				$pos++;
+			}
+
+			if ($pos >= $len) {
+				break;
+			}
+
+			$start  = $pos;
+			$isWeak = substr($header, $pos, 2) === 'W/';
+
+			if ($isWeak) {
+				$pos += 2;
+			}
+
+			if ($pos >= $len || $header[$pos] !== '"') {
+				$nextComma = strpos($header, ',', $pos);
+
+				if ($nextComma === false) {
+					break;
+				}
+
+				$pos = $nextComma + 1;
+
+				continue;
+			}
+
+			$closeQuote = strpos($header, '"', $pos + 1);
+
+			if ($closeQuote === false) {
+				break;
+			}
+
+			$tagEnd = $closeQuote + 1;
+			$pos    = $tagEnd;
+
+			while ($pos < $len && ($header[$pos] === ' ' || $header[$pos] === "\t")) {
+				$pos++;
+			}
+
+			if ($pos < $len && $header[$pos] !== ',') {
+				// Malformed trailing characters after closing quote; discard token up to next comma.
+				$nextComma = strpos($header, ',', $pos);
+
+				if ($nextComma === false) {
+					break;
+				}
+
+				$pos = $nextComma + 1;
+
+				continue;
+			}
+
+			$tags[] = substr($header, $start, $tagEnd - $start);
+			$count++;
+
+			if ($pos < $len && $header[$pos] === ',') {
+				$pos++;
+			}
+		}
+
+		return $tags;
 	}
 
 	/**

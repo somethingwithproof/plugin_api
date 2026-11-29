@@ -88,8 +88,8 @@ final class Settings {
 	 * @return self
 	 */
 	public static function fromRow(array $row): self {
-		$enabledRaw = $row['api_enabled'] ?? 'on';
-		$enabled    = $enabledRaw === '' ? true : ($enabledRaw === 'on' || $enabledRaw === true || $enabledRaw === '1');
+		$enabledRaw = $row['api_enabled'] ?? null;
+		$enabled    = $enabledRaw === null ? true : ($enabledRaw === 'on' || $enabledRaw === true || $enabledRaw === '1');
 
 		$rateRaw = $row['api_rate_limit_per_min'] ?? self::DEFAULT_RATE_LIMIT_PER_MIN;
 		$rate    = is_numeric($rateRaw) ? (int) $rateRaw : self::DEFAULT_RATE_LIMIT_PER_MIN;
