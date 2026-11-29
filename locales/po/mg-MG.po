@@ -127,6 +127,14 @@ msgid "Reject non-HTTPS API requests with 400 FAILED_PRECONDITION."
 msgstr "Lavina miaraka amin'ny 400 FAILED_PRECONDITION ireo fangatahana API tsy mampiasa HTTPS."
 
 #: lib/Settings.php
+msgid "Trusted Reverse Proxies"
+msgstr "Proxy mivadika azo itokisana"
+
+#: lib/Settings.php
+msgid "Comma- or newline-separated IPv4/IPv6 addresses or CIDR blocks trusted to supply X-Forwarded-Proto."
+msgstr "Adiresy IPv4/IPv6 na sakana CIDR sarahan'ny faingo na andalana vaovao azo itokisana hanome X-Forwarded-Proto."
+
+#: lib/Settings.php
 msgid "Max Request Body Size (Bytes)"
 msgstr "Haben'ny Votoatin'ny Fangatahana Ambony Indrindra (Oktety)"
 

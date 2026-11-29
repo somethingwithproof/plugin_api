@@ -21,6 +21,8 @@ declare(strict_types=1);
 
 namespace Somethingwithproof\Api;
 
+use Somethingwithproof\Api\Auth\TokenService;
+
 /**
  * Declarative configuration settings stored in Cacti's settings table.
  */
@@ -35,6 +37,7 @@ final class Settings {
 		'api_cors_origins',
 		'api_cors_allow_credentials',
 		'api_require_tls',
+		'api_trusted_proxies',
 		'api_max_body_bytes',
 		'api_enable_yaml_negotiation',
 		'api_uninstall_keep_tables',
@@ -67,6 +70,7 @@ final class Settings {
 	 * @param int          $maxBodyBytes          Maximum permitted HTTP request body length in bytes.
 	 * @param bool         $enableYamlNegotiation Whether Accept: application/yaml triggers YAML serialization.
 	 * @param bool         $uninstallKeepTables   Whether uninstall retains plugin_api_* tables.
+	 * @param list<string> $trustedProxies        Validated IPv4/IPv6 addresses or CIDR blocks trusted for X-Forwarded-Proto.
 	 */
 	public function __construct(
 		public readonly bool $enabled = true,
@@ -78,6 +82,7 @@ final class Settings {
 		public readonly int $maxBodyBytes = self::DEFAULT_MAX_BODY_BYTES,
 		public readonly bool $enableYamlNegotiation = false,
 		public readonly bool $uninstallKeepTables = false,
+		public readonly array $trustedProxies = [],
 	) {
 	}
 
@@ -125,6 +130,29 @@ final class Settings {
 		$corsCreds = ($row['api_cors_allow_credentials'] ?? '') === 'on' || ($row['api_cors_allow_credentials'] ?? false) === true;
 		$reqTls    = ($row['api_require_tls'] ?? '') === 'on' || ($row['api_require_tls'] ?? false) === true;
 
+		$proxiesRaw     = $row['api_trusted_proxies'] ?? '';
+		$trustedProxies = [];
+
+		if (is_array($proxiesRaw)) {
+			foreach ($proxiesRaw as $entry) {
+				if (is_scalar($entry)) {
+					$trimmed = trim((string) $entry);
+
+					if ($trimmed !== '' && TokenService::isValidCidr($trimmed)) {
+						$trustedProxies[] = $trimmed;
+					}
+				}
+			}
+		} elseif (is_scalar($proxiesRaw)) {
+			foreach (preg_split('/[\r\n,]+/', (string) $proxiesRaw) ?: [] as $entry) {
+				$trimmed = trim($entry);
+
+				if ($trimmed !== '' && TokenService::isValidCidr($trimmed)) {
+					$trustedProxies[] = $trimmed;
+				}
+			}
+		}
+
 		$maxBodyRaw = $row['api_max_body_bytes'] ?? self::DEFAULT_MAX_BODY_BYTES;
 		$maxBody    = is_numeric($maxBodyRaw) ? (int) $maxBodyRaw : self::DEFAULT_MAX_BODY_BYTES;
 		$maxBody    = max(1024, min(10485760, $maxBody));
@@ -142,6 +170,7 @@ final class Settings {
 			maxBodyBytes: $maxBody,
 			enableYamlNegotiation: $yamlNeg,
 			uninstallKeepTables: $keep,
+			trustedProxies: array_values(array_unique($trustedProxies)),
 		);
 	}
 
@@ -158,6 +187,7 @@ final class Settings {
 			'api_cors_origins'            => $this->corsOrigins,
 			'api_cors_allow_credentials'  => $this->corsAllowCredentials,
 			'api_require_tls'             => $this->requireTls,
+			'api_trusted_proxies'         => $this->trustedProxies,
 			'api_max_body_bytes'          => $this->maxBodyBytes,
 			'api_enable_yaml_negotiation' => $this->enableYamlNegotiation,
 			'api_uninstall_keep_tables'   => $this->uninstallKeepTables,
@@ -216,6 +246,14 @@ final class Settings {
 				'description'   => __('Reject non-HTTPS API requests with 400 FAILED_PRECONDITION.', 'api'),
 				'method'        => 'checkbox',
 				'default'       => '',
+			],
+			'api_trusted_proxies' => [
+				'friendly_name' => __('Trusted Reverse Proxies', 'api'),
+				'description'   => __('Comma- or newline-separated IPv4/IPv6 addresses or CIDR blocks trusted to supply X-Forwarded-Proto.', 'api'),
+				'method'        => 'textarea',
+				'default'       => '',
+				'textarea_rows' => '3',
+				'textarea_cols' => '60',
 			],
 			'api_max_body_bytes' => [
 				'friendly_name' => __('Max Request Body Size (Bytes)', 'api'),

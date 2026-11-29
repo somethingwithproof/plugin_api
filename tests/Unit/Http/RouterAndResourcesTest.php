@@ -121,6 +121,16 @@ final class RouterAndResourcesTest extends TestCase {
 		$this->assertSame(200, $gRender->statusCode);
 		$this->assertSame('image/svg+xml', $gRender->body['contentType']);
 
+		// Empty JSON object "{}" is valid on :render (selects default PNG), while empty array "[]" fails 400.
+		$gRenderEmptyObj = $router->handle(new Request('POST', '/v1/devices/1/graphs/10:render', [], $auth + ['Content-Type' => 'application/json'], '{}'), 1700000033);
+		$this->assertSame(200, $gRenderEmptyObj->statusCode);
+		$this->assertSame('image/png', $gRenderEmptyObj->body['contentType']);
+		$this->assertSame(400, $router->handle(new Request('POST', '/v1/devices/1/graphs/10:render', [], $auth + ['Content-Type' => 'application/json'], '[]'), 1700000033)->statusCode);
+
+		// Case-insensitive Bearer scheme authenticates while preserving token bytes.
+		$lowerBearer = $router->handle(new Request('GET', '/v1/sites', [], ['Authorization' => 'bearer ' . $admin['token']]), 1700000033);
+		$this->assertSame(200, $lowerBearer->statusCode);
+
 		// Tokens collection CRUD + :revoke.
 		$tCreate = $router->handle(new Request('POST', '/v1/tokens', [], $auth + ['Content-Type' => 'application/json'], json_encode(['display_name' => 'SubToken', 'scopes' => ['read'], 'ttl_days' => 30], JSON_THROW_ON_ERROR)), 1700000034);
 		$this->assertSame(201, $tCreate->statusCode);
@@ -278,6 +288,23 @@ final class RouterAndResourcesTest extends TestCase {
 		$this->assertSame('no-store', $headers['Cache-Control']);
 		$this->assertSame('application/yaml; charset=utf-8', $headers['Content-Type']);
 		$this->assertStringContainsString('totalSize: 1', $yamlResp->renderBody());
+
+		// RFC 9110 Accept quality weights: q=0 rejects YAML, higher JSON weight selects JSON, higher YAML weight selects YAML.
+		$qZeroResp = $router->handle(new Request('GET', '/v1/sites', [], ['Authorization' => 'Bearer ' . $admin['token'], 'Accept' => 'application/json, application/yaml;q=0'], '', '127.0.0.1', true), 1700000014);
+		$this->assertSame('application/json; charset=utf-8', $qZeroResp->resolvedHeaders()['Content-Type']);
+
+		$qPrefYaml = $router->handle(new Request('GET', '/v1/sites', [], ['Authorization' => 'Bearer ' . $admin['token'], 'Accept' => 'application/json;q=0.5, application/yaml;q=0.9'], '', '127.0.0.1', true), 1700000015);
+		$this->assertSame('application/yaml; charset=utf-8', $qPrefYaml->resolvedHeaders()['Content-Type']);
+
+		$qWildcard = $router->handle(new Request('GET', '/v1/sites', [], ['Authorization' => 'Bearer ' . $admin['token'], 'Accept' => 'application/yaml, */*'], '', '127.0.0.1', true), 1700000016);
+		$this->assertSame('application/yaml; charset=utf-8', $qWildcard->resolvedHeaders()['Content-Type']);
+
+		// YAML mapping keys starting with reserved indicators (e.g. @type) are quoted for valid YAML 1.2.
+		$yamlWithAtType = \Somethingwithproof\Api\Http\Response::encodeYaml([
+			'metadata' => ['@type' => 'type.googleapis.com/cacti.api.v1.OperationMetadata', 'nested' => ['@key' => 'v']],
+		]);
+		$this->assertStringContainsString('"@type": "type.googleapis.com/cacti.api.v1.OperationMetadata"', $yamlWithAtType);
+		$this->assertStringContainsString('"@key": "v"', $yamlWithAtType);
 
 		// Wildcard "*" NEVER emits Access-Control-Allow-Credentials: true.
 		$wildcardSettings = new Settings(corsOrigins: ['*'], corsAllowCredentials: true);

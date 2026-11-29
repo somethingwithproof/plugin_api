@@ -877,10 +877,51 @@ final class CactiApiRepository implements ApiRepositoryInterface {
 			return false;
 		}
 
-		$listed = $listedCount > 0;
-
 		// Cacti policy 1 = default allow (perms table contains explicit denials); policy 2 = default deny.
-		return $policy === 2 ? $listed : !$listed;
+		$userAllowed = $policy === 2 ? ($listedCount > 0) : ($listedCount === 0);
+
+		if ($userAllowed) {
+			return true;
+		}
+
+		// Evaluate enabled Cacti user groups (OR with direct user policy, matching Cacti lib/auth.php).
+		/** @var mixed $groupRows */
+		$groupRows = db_fetch_assoc_prepared(
+			'SELECT uag.' . $policyColumn . ' AS policy, '
+				. '(SELECT COUNT(*) FROM user_auth_group_perms AS uagp '
+				. 'WHERE uagp.group_id = uag.id AND uagp.item_id = ? AND uagp.type = ?) AS listed '
+				. 'FROM user_auth_group AS uag '
+				. 'INNER JOIN user_auth_group_members AS uagm ON uag.id = uagm.group_id '
+				. 'WHERE uag.enabled = \'on\' AND uagm.user_id = ?',
+			[$itemId, $permType, $userId],
+			true,
+			$this->connection
+		);
+
+		if (!is_array($groupRows)) {
+			return false;
+		}
+
+		foreach ($groupRows as $row) {
+			if (!is_array($row)) {
+				continue;
+			}
+
+			$groupPolicy = is_numeric($row['policy'] ?? null) ? (int) $row['policy'] : 0;
+			$groupListed = is_numeric($row['listed'] ?? null) ? (int) $row['listed'] : null;
+
+			if (($groupPolicy !== 1 && $groupPolicy !== 2) || $groupListed === null) {
+				continue;
+			}
+
+			$groupAllowed = $groupPolicy === 2 ? ($groupListed > 0) : ($groupListed === 0);
+
+			if ($groupAllowed) {
+				return true;
+			}
+		}
+
+		return false;
 	}
 
 	/**

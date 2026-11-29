@@ -358,6 +358,10 @@ final class TokenService {
 		}
 
 		foreach ($cidrs as $cidr) {
+			if (!self::isValidCidr($cidr)) {
+				continue;
+			}
+
 			$parts  = explode('/', $cidr, 2);
 			$netBin = @inet_pton($parts[0]);
 
@@ -386,7 +390,7 @@ final class TokenService {
 	 * @param string $cidr Candidate IP or IP/prefix string.
 	 * @return bool
 	 */
-	private static function isValidCidr(string $cidr): bool {
+	public static function isValidCidr(string $cidr): bool {
 		$parts = explode('/', $cidr, 2);
 		$bin   = @inet_pton($parts[0]);
 

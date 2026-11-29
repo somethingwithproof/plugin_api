@@ -511,7 +511,16 @@ final class FilterParser {
 
 		if ($type === self::TOK_NUMBER) {
 			if (str_contains($value, '.') || str_contains($value, 'e') || str_contains($value, 'E')) {
-				return (float) $value;
+				$float = (float) $value;
+
+				if (!is_finite($float)) {
+					throw ApiException::invalidArgument(
+						sprintf('Numeric literal "%s" is out of range in filter expression.', $value),
+						[['field' => 'filter', 'description' => 'Numeric literal must be a finite number.']]
+					);
+				}
+
+				return $float;
 			}
 
 			return (int) $value;

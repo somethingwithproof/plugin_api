@@ -127,6 +127,14 @@ msgid "Reject non-HTTPS API requests with 400 FAILED_PRECONDITION."
 msgstr "Yala izicelo ze-API ezingeyiyo i-HTTPS nge-400 FAILED_PRECONDITION."
 
 #: lib/Settings.php
+msgid "Trusted Reverse Proxies"
+msgstr "Iiproksi eziguqulayo ezithenjiweyo"
+
+#: lib/Settings.php
+msgid "Comma- or newline-separated IPv4/IPv6 addresses or CIDR blocks trusted to supply X-Forwarded-Proto."
+msgstr "Iidilesi ze-IPv4/IPv6 okanye iibloko ze-CIDR ezahlulwe ngekoma okanye umgca omtsha ezithenjiweyo ukunikezela nge-X-Forwarded-Proto."
+
+#: lib/Settings.php
 msgid "Max Request Body Size (Bytes)"
 msgstr "Elona Nani Liphezulu loBungakanani beSicelo (Iibhayithi)"
 

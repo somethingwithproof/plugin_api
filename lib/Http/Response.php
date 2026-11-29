@@ -22,6 +22,7 @@ declare(strict_types=1);
 namespace Somethingwithproof\Api\Http;
 
 use Somethingwithproof\Api\Aip\ErrorStatus;
+use Somethingwithproof\Api\Aip\IdempotencyStore;
 use Somethingwithproof\Api\Settings;
 
 /**
@@ -201,7 +202,7 @@ final class Response {
 			return self::encodeYaml($this->body) . "\n";
 		}
 
-		return json_encode($this->body, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+		return json_encode($this->body, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE, IdempotencyStore::MAX_JSON_DEPTH);
 	}
 
 	/**
@@ -272,7 +273,7 @@ final class Response {
 		}
 
 		foreach ($value as $k => $v) {
-			$keyStr = (string) $k;
+			$keyStr = self::formatYamlKey((string) $k);
 
 			if (is_array($v) && $v !== []) {
 				$lines[] = $pad . $keyStr . ":\n" . self::encodeYaml($v, $indent + 1);
@@ -282,5 +283,22 @@ final class Response {
 		}
 
 		return implode("\n", $lines);
+	}
+
+	/**
+	 * Format a YAML 1.2 mapping key, quoting any key that cannot safely appear as a plain scalar.
+	 *
+	 * @param string $key Mapping key string.
+	 * @return string
+	 */
+	private static function formatYamlKey(string $key): string {
+		if (
+			preg_match('/^[A-Za-z_][A-Za-z0-9_-]*\z/', $key) === 1
+			&& !in_array(strtolower($key), ['true', 'false', 'null'], true)
+		) {
+			return $key;
+		}
+
+		return json_encode($key, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
 	}
 }

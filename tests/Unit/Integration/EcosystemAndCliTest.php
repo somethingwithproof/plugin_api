@@ -62,7 +62,7 @@ final class EcosystemAndCliTest extends TestCase {
 		$this->assertSame(120, $exported['api_rate_limit_per_min']);
 		$this->assertArrayNotHasKey('tokens', $exported);
 
-		$this->assertSame([], ($desc['validate'])(['api_rate_limit_per_min' => 240, 'api_require_tls' => true]));
+		$this->assertSame([], ($desc['validate'])(['api_rate_limit_per_min' => 240, 'api_require_tls' => true, 'api_trusted_proxies' => ['10.0.0.0/8', '2001:db8::/32']]));
 		$badErrors = ($desc['validate'])([
 			'unknown_key'                => 1,
 			'api_rate_limit_per_min'     => 0,
@@ -70,8 +70,9 @@ final class EcosystemAndCliTest extends TestCase {
 			'api_max_body_bytes'         => 100,
 			'api_cors_origins'           => ['*'],
 			'api_cors_allow_credentials' => true,
+			'api_trusted_proxies'        => ['not-a-cidr'],
 		]);
-		$this->assertCount(5, $badErrors);
+		$this->assertCount(6, $badErrors);
 
 		$plan = ($desc['plan'])(['api_rate_limit_per_min' => 300, 'api_require_tls' => true], []);
 		$this->assertCount(2, $plan);
@@ -414,7 +415,8 @@ final class EcosystemAndCliTest extends TestCase {
 		$this->assertTrue(Settings::fromRow([])->enabled);
 		$this->assertFalse(Settings::fromRow(['api_enabled' => ''])->enabled);
 		$this->assertFalse(Settings::fromRow(['api_enabled' => false])->enabled);
-		$this->assertCount(10, Settings::form());
+		$this->assertSame(['10.0.0.0/8'], Settings::fromRow(['api_trusted_proxies' => "10.0.0.0/8\ninvalid\n10.0.0.1/abc"])->trustedProxies);
+		$this->assertCount(11, Settings::form());
 
 		$this->assertCount(4, Schema::tables());
 		$this->assertTrue(api_php_supported());

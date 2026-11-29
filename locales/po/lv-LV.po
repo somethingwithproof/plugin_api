@@ -127,6 +127,14 @@ msgid "Reject non-HTTPS API requests with 400 FAILED_PRECONDITION."
 msgstr "Noraidīt ne-HTTPS API pieprasījumus ar kļūdu 400 FAILED_PRECONDITION."
 
 #: lib/Settings.php
+msgid "Trusted Reverse Proxies"
+msgstr "Uzticami apgrieztie starpniekserveri"
+
+#: lib/Settings.php
+msgid "Comma- or newline-separated IPv4/IPv6 addresses or CIDR blocks trusted to supply X-Forwarded-Proto."
+msgstr "Ar komatu vai jaunu rindu atdalītas IPv4/IPv6 adreses vai CIDR bloki, kuriem uzticas X-Forwarded-Proto nodošanai."
+
+#: lib/Settings.php
 msgid "Max Request Body Size (Bytes)"
 msgstr "Maks. pieprasījuma pamatteksta lielums (baitos)"
 

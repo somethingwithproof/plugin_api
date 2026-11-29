@@ -219,6 +219,15 @@ final class CactiRepositoryAndSchemaTest extends TestCase {
 		$this->assertFalse($repo->isGraphAllowedForUser(1, 5));
 		$this->assertFalse($repo->isTreeAllowedForUser(1, 5));
 
+		// Enabled group grant allows access when direct user policy denies.
+		$GLOBALS['__db_next']['assoc'] = [['policy' => 2, 'listed' => 1]];
+		$this->assertTrue($repo->isDeviceAllowedForUser(1, 5));
+
+		// Group query DB error fails closed.
+		$GLOBALS['__db_next']['assoc'] = false;
+		$this->assertFalse($repo->isDeviceAllowedForUser(1, 5));
+		$GLOBALS['__db_next']['assoc'] = [];
+
 		$GLOBALS['__db_next']['cell'] = false;
 		$this->assertFalse($repo->isDeviceAllowedForUser(1, 5));
 		$GLOBALS['__db_next']['cell'] = 0;

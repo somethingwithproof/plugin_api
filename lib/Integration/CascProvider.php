@@ -21,6 +21,7 @@ declare(strict_types=1);
 
 namespace Somethingwithproof\Api\Integration;
 
+use Somethingwithproof\Api\Auth\TokenService;
 use Somethingwithproof\Api\Settings;
 
 /**
@@ -93,6 +94,20 @@ final class CascProvider {
 				$errors[] = 'api_cors_origins must be a list of origin URLs.';
 			} elseif ($creds && in_array('*', $origins, true)) {
 				$errors[] = 'api_cors_origins cannot include "*" when api_cors_allow_credentials is true.';
+			}
+
+			if (array_key_exists('api_trusted_proxies', $desired)) {
+				$proxies = $desired['api_trusted_proxies'];
+
+				if (!is_array($proxies)) {
+					$errors[] = 'api_trusted_proxies must be a list of IPv4/IPv6 addresses or CIDR blocks.';
+				} else {
+					foreach ($proxies as $entry) {
+						if (!is_string($entry) || !TokenService::isValidCidr(trim($entry))) {
+							$errors[] = sprintf('Invalid api_trusted_proxies entry "%s".', is_scalar($entry) ? (string) $entry : gettype($entry));
+						}
+					}
+				}
 			}
 
 			return $errors;

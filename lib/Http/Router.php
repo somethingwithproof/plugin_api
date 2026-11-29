@@ -294,21 +294,37 @@ final class Router {
 			return Response::ok(OpenApiGenerator::generate($this->extensionRegistry, $this->apiVersion));
 		}
 
-		$isMutation = in_array($request->method, ['POST', 'PATCH', 'DELETE'], true);
-		$rawReqId   = $isMutation ? ($request->queryParam('request_id') ?? $request->header('Idempotency-Key')) : null;
-		$reqId      = null;
-		$reqHash    = null;
+		$isMutation      = in_array($request->method, ['POST', 'PATCH', 'DELETE'], true);
+		$rawReqId        = $isMutation ? ($request->queryParam('request_id') ?? $request->header('Idempotency-Key')) : null;
+		$reqId           = null;
+		$reqHash         = null;
+		$resourceOwnerId = null;
 
 		if ($rawReqId !== null && trim($rawReqId) !== '') {
-			$reqId      = IdempotencyStore::validateRequestId($rawReqId);
-			$body       = $request->jsonBody($this->settings->maxBodyBytes);
-			$effQuery   = $request->query;
+			$reqId    = IdempotencyStore::validateRequestId($rawReqId);
+			$body     = $request->jsonBody($this->settings->maxBodyBytes);
+			$effQuery = $request->query;
 			unset($effQuery['request_id']);
-			$reqHash    = IdempotencyStore::fingerprint($principal->userId, $request->method, $path, $body, $effQuery);
-			$cached     = $this->idempotency->lookup($reqId, $principal->userId, $request->method, $path, $reqHash, $now);
+			$reqHash  = IdempotencyStore::fingerprint(
+				$principal->userId,
+				$request->method,
+				$path,
+				$body,
+				$effQuery,
+				$request->header('If-Match')
+			);
+			$cached   = $this->idempotency->lookup($reqId, $principal->userId, $request->method, $path, $reqHash, $now);
 
 			if ($cached !== null) {
-				$this->assertReplayAuthorized($path, $principal);
+				$this->assertReplayAuthorized($path, $request->method, $body, $principal, $cached['owner_id']);
+
+				if ($cached['unserializable']) {
+					throw ApiException::internal('Previous mutation with this request_id committed, but its response could not be cached for replay.');
+				}
+
+				if ($cached['status_code'] === 204) {
+					return Response::noContent(['X-Idempotent-Replay' => 'true']);
+				}
 
 				return new Response(
 					$cached['status_code'],
@@ -316,6 +332,9 @@ final class Router {
 					['X-Idempotent-Replay' => 'true']
 				);
 			}
+
+			// Capture the target owner before DELETE/revoke/cancel so replay retains ownership verification.
+			$resourceOwnerId = $this->resolveResourceOwnerId($path, $body, $principal);
 		}
 
 		$ctx      = new ResourceContext(
@@ -334,32 +353,104 @@ final class Router {
 			$cacheBody = $response->body ?? [];
 			unset($cacheBody['plainTextToken']);
 
-			$this->idempotency->record(
-				$reqId,
-				$principal->userId,
-				$request->method,
-				$path,
-				$reqHash,
-				$response->statusCode,
-				$cacheBody,
-				$now
-			);
+			try {
+				$this->idempotency->record(
+					$reqId,
+					$principal->userId,
+					$request->method,
+					$path,
+					$reqHash,
+					$response->statusCode,
+					$cacheBody,
+					$now,
+					$resourceOwnerId
+				);
+			} catch (\JsonException $e) {
+				// Mutation already committed; record a non-re-executable fallback marker so retries never duplicate it.
+				$this->idempotency->recordUnserializableFallback(
+					$reqId,
+					$principal->userId,
+					$request->method,
+					$path,
+					$reqHash,
+					$now,
+					$resourceOwnerId
+				);
+
+				throw ApiException::internal('Mutation committed, but response could not be serialized for idempotent replay.');
+			}
 		}
 
 		return $response;
 	}
 
 	/**
-	 * Re-verify the active principal's scope, realm, and object ACL before replaying a cached mutation response.
+	 * Resolve the owner user ID for token or operation targets prior to mutation execution.
 	 *
-	 * Prevents a downgraded user or read-only token from replaying a previously cached write response.
-	 *
-	 * @param string    $path      Normalized API path.
-	 * @param Principal $principal Active authenticated caller.
-	 * @return void
-	 * @throws ApiException With 403 PERMISSION_DENIED if the caller no longer has access.
+	 * @param string               $path      Normalized API path.
+	 * @param array<string, mixed> $body      Decoded request JSON body.
+	 * @param Principal            $principal Authenticated caller.
+	 * @return int|null
 	 */
-	private function assertReplayAuthorized(string $path, Principal $principal): void {
+	private function resolveResourceOwnerId(string $path, array $body, Principal $principal): ?int {
+		if (!str_starts_with($path, '/v1/')) {
+			return null;
+		}
+
+		$relative = trim(substr($path, 4), '/');
+		$colonPos = strrpos($relative, ':');
+
+		if ($colonPos !== false) {
+			$relative = substr($relative, 0, $colonPos);
+		}
+
+		$segments   = explode('/', $relative, 6);
+		$collection = $segments[0];
+
+		if ($collection === 'tokens') {
+			if (count($segments) === 1) {
+				return isset($body['user_id']) && is_numeric($body['user_id'])
+					? (int) $body['user_id']
+					: $principal->userId;
+			}
+
+			if (count($segments) === 2) {
+				$token = $this->repository->findTokenById($segments[1]);
+
+				return $token !== null ? $token['user_id'] : null;
+			}
+		}
+
+		if ($collection === 'operations' && count($segments) === 2) {
+			$op = $this->repository->getOperation($segments[1]);
+
+			return $op !== null ? $op['user_id'] : null;
+		}
+
+		return null;
+	}
+
+	/**
+	 * Re-verify the active principal's scope, realm, ownership, and object ACL before replaying a cached mutation response.
+	 *
+	 * Prevents a downgraded user, narrower-scoped token, or disabled extension from replaying
+	 * a previously cached response.
+	 *
+	 * @param string               $path          Normalized API path.
+	 * @param string               $method        HTTP method (POST, PATCH, DELETE).
+	 * @param array<string, mixed> $body          Decoded request JSON body.
+	 * @param Principal            $principal     Active authenticated caller.
+	 * @param int|null             $cachedOwnerId Original resource owner ID captured prior to mutation.
+	 * @return void
+	 * @throws ApiException With 403 PERMISSION_DENIED or 404 NOT_FOUND if replay is not authorized.
+	 */
+	private function assertReplayAuthorized(
+		string $path,
+		string $method,
+		array $body,
+		Principal $principal,
+		?int $cachedOwnerId,
+	): void {
 		if (!str_starts_with($path, '/v1/')) {
 			throw ApiException::permissionDenied('Caller is not authorized to replay this request.');
 		}
@@ -428,6 +519,54 @@ final class Router {
 				}
 			}
 
+			if ($collection === 'tokens') {
+				if (count($segments) === 1 && $method === 'POST') {
+					$scopes = [];
+
+					if (is_array($body['scopes'] ?? null)) {
+						foreach ($body['scopes'] as $s) {
+							if (is_string($s)) {
+								$scopes[] = $s;
+							}
+						}
+					} else {
+						$scopes = [Principal::SCOPE_READ];
+					}
+
+					foreach ($scopes as $requestedScope) {
+						if (!$principal->hasScope(strtolower(trim($requestedScope)))) {
+							throw ApiException::permissionDenied(
+								sprintf('Cannot replay token creation with scope "%s" exceeding caller privileges.', $requestedScope)
+							);
+						}
+					}
+
+					$targetUserId = isset($body['user_id']) && is_numeric($body['user_id'])
+						? (int) $body['user_id']
+						: ($cachedOwnerId ?? $principal->userId);
+
+					if (!$principal->isAdmin && $targetUserId !== $principal->userId) {
+						throw ApiException::permissionDenied('Only API administrators may create tokens for other users.');
+					}
+				} elseif (count($segments) === 2 && !$principal->isAdmin) {
+					$liveToken = $this->repository->findTokenById($segments[1]);
+					$ownerId   = $liveToken !== null ? $liveToken['user_id'] : $cachedOwnerId;
+
+					if ($ownerId === null || $ownerId !== $principal->userId) {
+						throw ApiException::permissionDenied('You do not have permission to access this token.');
+					}
+				}
+			}
+
+			if ($collection === 'operations' && count($segments) === 2 && !$principal->isAdmin) {
+				$liveOp  = $this->repository->getOperation($segments[1]);
+				$ownerId = $liveOp !== null ? $liveOp['user_id'] : $cachedOwnerId;
+
+				if ($ownerId === null || $ownerId !== $principal->userId) {
+					throw ApiException::permissionDenied('You do not have permission to access this operation.');
+				}
+			}
+
 			return;
 		}
 
@@ -443,11 +582,8 @@ final class Router {
 			return;
 		}
 
-		$fallback = $principal->checkAccess(Principal::SCOPE_WRITE);
-
-		if (!$fallback->isAllowed()) {
-			throw ApiException::permissionDenied($fallback->reason() !== '' ? $fallback->reason() : 'Permission denied.');
-		}
+		// Fail closed when no active core or extension route supplies a replay policy.
+		throw ApiException::notFound(sprintf('Collection "%s" was not found.', $collection));
 	}
 
 	/**

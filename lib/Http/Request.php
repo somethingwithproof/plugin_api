@@ -188,7 +188,7 @@ final class Request {
 		}
 
 		try {
-			$decoded = json_decode($this->rawBody, true, 32, JSON_THROW_ON_ERROR);
+			$decoded = json_decode($this->rawBody, false, 32, JSON_THROW_ON_ERROR);
 		} catch (\JsonException) {
 			throw ApiException::invalidArgument(
 				'Malformed JSON request body.',
@@ -196,16 +196,17 @@ final class Request {
 			);
 		}
 
-		if (!is_array($decoded) || array_is_list($decoded)) {
+		if (!($decoded instanceof \stdClass)) {
 			throw ApiException::invalidArgument(
 				'JSON request body must be an object.',
 				[['field' => 'body', 'description' => 'Expected a JSON object at top level.']]
 			);
 		}
 
-		$out = [];
+		$converted = self::convertJsonObject($decoded);
+		$out       = [];
 
-		foreach ($decoded as $k => $v) {
+		foreach ($converted as $k => $v) {
 			$out[(string) $k] = $v;
 		}
 
@@ -213,31 +214,138 @@ final class Request {
 	}
 
 	/**
-	 * Extract Bearer token from Authorization header if present.
+	 * Extract Bearer token from Authorization header if present (case-insensitive scheme per RFC 9110).
 	 *
 	 * @return string|null
 	 */
 	public function bearerToken(): ?string {
 		$auth = $this->header('Authorization');
 
-		if ($auth === null || !str_starts_with($auth, 'Bearer ')) {
+		if ($auth === null || preg_match('/^bearer[ \t]+(.+)\z/i', $auth, $matches) !== 1) {
 			return null;
 		}
 
-		$token = trim(substr($auth, 7));
+		$token = trim($matches[1]);
 
 		return $token !== '' ? $token : null;
 	}
 
 	/**
-	 * Return true when client requested application/yaml in the Accept header.
+	 * Return true when the client's Accept header prefers application/yaml or text/yaml
+	 * over application/json according to RFC 9110 media ranges and quality weights.
 	 *
 	 * @return bool
 	 */
 	public function prefersYaml(): bool {
-		$accept = strtolower($this->header('Accept') ?? '');
+		$accept = trim($this->header('Accept') ?? '');
 
-		return str_contains($accept, 'application/yaml') || str_contains($accept, 'text/yaml');
+		if ($accept === '') {
+			return false;
+		}
+
+		$yamlQ          = 0.0;
+		$yamlExplicit   = false;
+		$jsonExplicitQ  = 0.0;
+		$jsonExplicit   = false;
+		$jsonWildcardQ  = 0.0;
+
+		foreach (explode(',', $accept) as $rawRange) {
+			$parts = explode(';', trim($rawRange));
+			$media = strtolower(trim($parts[0]));
+
+			if ($media === '') {
+				continue;
+			}
+
+			$q     = 1.0;
+			$valid = true;
+
+			for ($i = 1, $n = count($parts); $i < $n; $i++) {
+				$param = trim($parts[$i]);
+
+				if (preg_match('/^q\s*=\s*(.+)\z/i', $param, $m) === 1) {
+					$qStr = trim($m[1]);
+
+					if (preg_match('/^(?:0(?:\.[0-9]{0,3})?|1(?:\.0{0,3})?)\z/', $qStr) !== 1) {
+						$valid = false;
+						break;
+					}
+
+					$q = (float) $qStr;
+					break;
+				}
+			}
+
+			if (!$valid) {
+				continue;
+			}
+
+			if ($media === 'application/yaml' || $media === 'text/yaml') {
+				if (!$yamlExplicit || $q > $yamlQ) {
+					$yamlQ        = $q;
+					$yamlExplicit = true;
+				}
+			} elseif ($media === 'application/json') {
+				if (!$jsonExplicit || $q > $jsonExplicitQ) {
+					$jsonExplicitQ = $q;
+					$jsonExplicit  = true;
+				}
+			} elseif ($media === 'application/*' || $media === '*/*') {
+				if ($q > $jsonWildcardQ) {
+					$jsonWildcardQ = $q;
+				}
+			}
+		}
+
+		if (!$yamlExplicit || $yamlQ <= 0.0) {
+			return false;
+		}
+
+		if ($jsonExplicit) {
+			return $yamlQ > $jsonExplicitQ;
+		}
+
+		return $yamlQ >= $jsonWildcardQ;
+	}
+
+	/**
+	 * Recursively convert decoded stdClass objects into associative arrays while preserving lists.
+	 *
+	 * @param \stdClass $object Decoded JSON object.
+	 * @return array<string, mixed>
+	 */
+	private static function convertJsonObject(\stdClass $object): array {
+		$out = [];
+
+		foreach (get_object_vars($object) as $k => $v) {
+			$out[(string) $k] = self::convertJsonValue($v);
+		}
+
+		return $out;
+	}
+
+	/**
+	 * Recursively normalize a decoded JSON value from stdClass/array form to array form.
+	 *
+	 * @param mixed $value Decoded JSON value.
+	 * @return mixed
+	 */
+	private static function convertJsonValue(mixed $value): mixed {
+		if ($value instanceof \stdClass) {
+			return self::convertJsonObject($value);
+		}
+
+		if (is_array($value)) {
+			$out = [];
+
+			foreach ($value as $k => $v) {
+				$out[$k] = self::convertJsonValue($v);
+			}
+
+			return $out;
+		}
+
+		return $value;
 	}
 
 	/**

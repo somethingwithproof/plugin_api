@@ -127,6 +127,14 @@ msgid "Reject non-HTTPS API requests with 400 FAILED_PRECONDITION."
 msgstr "Odrzucaj zapytania API bez HTTPS kodem 400 FAILED_PRECONDITION."
 
 #: lib/Settings.php
+msgid "Trusted Reverse Proxies"
+msgstr "Zaufane serwery odwrotnego proxy"
+
+#: lib/Settings.php
+msgid "Comma- or newline-separated IPv4/IPv6 addresses or CIDR blocks trusted to supply X-Forwarded-Proto."
+msgstr "Oddzielone przecinkami lub nowymi liniami adresy IPv4/IPv6 lub bloki CIDR zaufane do przekazywania X-Forwarded-Proto."
+
+#: lib/Settings.php
 msgid "Max Request Body Size (Bytes)"
 msgstr "Maksymalny rozmiar treści żądania (bajty)"
 

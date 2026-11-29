@@ -306,5 +306,138 @@ final class AdversarialSecurityTest extends TestCase {
 		$p2 = $router->handle(new Request('PATCH', '/v1/sites/1', ['request_id' => $patchReqId, 'update_mask' => 'country'], $writeAuth, $patchPayload), 1700000031);
 		$this->assertSame(409, $p2->statusCode);
 		$this->assertSame(ErrorStatus::ABORTED, $p2->body['error']['status'] ?? null);
+
+		// Malformed CIDR suffix must never degrade to /0 wildcard match.
+		$this->assertFalse(TokenService::ipMatchesAnyCidr('192.168.1.1', ['10.0.0.1/abc']));
+	}
+
+	/**
+	 * Verify If-Match idempotency fingerprinting, bodyless 204 replay, deep/unserializable
+	 * extension replay safety, token scope-grant replay checks, post-DELETE ownership replay
+	 * checks, and fail-closed replay when an extension is disabled.
+	 *
+	 * @return void
+	 */
+	public function testIdempotencyIfMatch204OwnershipScopesAndDisabledExtensionReplay(): void {
+		$repo       = InMemoryApiRepository::withDefaultFixtures();
+		$repo->userRealms[1][] = 'ext_view.php';
+		$repo->userRealms[1][] = 'ext_write.php';
+		$tokens     = new TokenService($repo);
+		$adminTok   = $tokens->create(1, 'admin', ['read', 'write', 'admin'], null, [], 1700000000);
+		$writeOnly  = $tokens->create(1, 'write-only', ['read', 'write'], null, [], 1700000000);
+		$user2Tok   = $tokens->create(2, 'user2-owned', ['read'], null, [], 1700000000);
+		$adminAuth  = ['Authorization' => 'Bearer ' . $adminTok['token'], 'Content-Type' => 'application/json'];
+		$writeAuth  = ['Authorization' => 'Bearer ' . $writeOnly['token'], 'Content-Type' => 'application/json'];
+
+		$extCalls = 0;
+		$registry = new ResourceRegistry();
+		$registry->dispatchHooks([
+			[
+				'name'     => 'extmod',
+				'file'     => 'setup.php',
+				'function' => static function () use (&$extCalls): array {
+					return [[
+						'plugin'      => 'extmod',
+						'collection'  => 'extmodItems',
+						'singleton'   => 'extmodItem',
+						'realm_read'  => 'ext_view.php',
+						'realm_write' => 'ext_write.php',
+						'handlers'    => [
+							'list'   => static fn (): array => [],
+							'create' => static function (array $body) use (&$extCalls): array {
+								$extCalls++;
+
+								if (($body['mode'] ?? '') === 'deep') {
+									$node = ['leaf' => 'ok'];
+
+									for ($i = 0; $i < 66; $i++) {
+										$node = ['lvl' => $node];
+									}
+
+									return $node;
+								}
+
+								if (($body['mode'] ?? '') === 'badfloat') {
+									return ['value' => INF];
+								}
+
+								return ['id' => 'ext-1', 'name' => 'extmodItems/ext-1'];
+							},
+						],
+					]];
+				},
+			],
+		]);
+
+		$router = new Router($repo, new Settings(), $registry, 'secret-key-0123456789abcdef01234567');
+
+		// 1. If-Match is bound into fingerprint: identical retry replays 200; changed If-Match conflicts 409.
+		$siteGet  = $router->handle(new Request('GET', '/v1/sites/1', [], $adminAuth), 1700000010);
+		$siteEtag = (string) ($siteGet->headers['ETag'] ?? '');
+		$imReqId  = '990e8400-e29b-41d4-a716-446655440001';
+		$imBody   = json_encode(['city' => 'Denver'], JSON_THROW_ON_ERROR);
+
+		$im1 = $router->handle(new Request('PATCH', '/v1/sites/1', ['request_id' => $imReqId, 'update_mask' => 'city'], $adminAuth + ['If-Match' => $siteEtag], $imBody), 1700000011);
+		$this->assertSame(200, $im1->statusCode);
+
+		$im2 = $router->handle(new Request('PATCH', '/v1/sites/1', ['request_id' => $imReqId, 'update_mask' => 'city'], $adminAuth + ['If-Match' => $siteEtag], $imBody), 1700000012);
+		$this->assertSame(200, $im2->statusCode);
+		$this->assertSame('true', $im2->headers['X-Idempotent-Replay'] ?? null);
+
+		$imBad = $router->handle(new Request('PATCH', '/v1/sites/1', ['request_id' => $imReqId, 'update_mask' => 'city'], $adminAuth + ['If-Match' => '"different"'], $imBody), 1700000013);
+		$this->assertSame(409, $imBad->statusCode);
+
+		// 2. Keyed 204 DELETE replays with null body, empty renderBody, and no Content-Type header.
+		$sNew    = $router->handle(new Request('POST', '/v1/sites', [], $adminAuth, json_encode(['display_name' => 'TempDel'], JSON_THROW_ON_ERROR)), 1700000014);
+		$delId   = (int) ($sNew->body['id'] ?? 0);
+		$delKey  = '990e8400-e29b-41d4-a716-446655440002';
+		$del1    = $router->handle(new Request('DELETE', '/v1/sites/' . $delId, ['request_id' => $delKey], $adminAuth), 1700000015);
+		$this->assertSame(204, $del1->statusCode);
+		$del2    = $router->handle(new Request('DELETE', '/v1/sites/' . $delId, ['request_id' => $delKey], $adminAuth), 1700000016);
+		$this->assertSame(204, $del2->statusCode);
+		$this->assertNull($del2->body);
+		$this->assertSame('', $del2->renderBody());
+		$this->assertSame('true', $del2->headers['X-Idempotent-Replay'] ?? null);
+		$this->assertArrayNotHasKey('Content-Type', $del2->resolvedHeaders());
+
+		// 3. Token create with admin scope cannot be replayed by a write-only token of the same user.
+		$adminCreateKey  = '990e8400-e29b-41d4-a716-446655440003';
+		$adminCreateBody = json_encode(['display_name' => 'SubAdmin', 'scopes' => ['admin']], JSON_THROW_ON_ERROR);
+		$this->assertSame(201, $router->handle(new Request('POST', '/v1/tokens', ['request_id' => $adminCreateKey], $adminAuth, $adminCreateBody), 1700000020)->statusCode);
+		$this->assertSame(403, $router->handle(new Request('POST', '/v1/tokens', ['request_id' => $adminCreateKey], $writeAuth, $adminCreateBody), 1700000021)->statusCode);
+
+		// 4. Admin deleting user 2's token cannot replay the DELETE using a non-admin token after losing admin scope.
+		$u2TokId    = (string) $user2Tok['resource']['id'];
+		$delU2Key   = '990e8400-e29b-41d4-a716-446655440004';
+		$this->assertSame(204, $router->handle(new Request('DELETE', '/v1/tokens/' . $u2TokId, ['request_id' => $delU2Key], $adminAuth), 1700000025)->statusCode);
+		$this->assertSame(403, $router->handle(new Request('DELETE', '/v1/tokens/' . $u2TokId, ['request_id' => $delU2Key], $writeAuth), 1700000026)->statusCode);
+
+		// 5. Extension returning 66-level nested JSON commits and replays cleanly without failing depth limits.
+		$deepKey  = '990e8400-e29b-41d4-a716-446655440005';
+		$deepBody = json_encode(['mode' => 'deep'], JSON_THROW_ON_ERROR);
+		$d1       = $router->handle(new Request('POST', '/v1/extmodItems', ['request_id' => $deepKey], $adminAuth, $deepBody), 1700000030);
+		$this->assertSame(201, $d1->statusCode);
+		$callsAfterDeep = $extCalls;
+		$d2       = $router->handle(new Request('POST', '/v1/extmodItems', ['request_id' => $deepKey], $adminAuth, $deepBody), 1700000031);
+		$this->assertSame(201, $d2->statusCode);
+		$this->assertSame('true', $d2->headers['X-Idempotent-Replay'] ?? null);
+		$this->assertSame($callsAfterDeep, $extCalls);
+
+		// 6. Extension returning non-finite float records fallback sentinel so retry never re-executes committed handler.
+		$badFloatKey  = '990e8400-e29b-41d4-a716-446655440006';
+		$badFloatBody = json_encode(['mode' => 'badfloat'], JSON_THROW_ON_ERROR);
+		$bf1          = $router->handle(new Request('POST', '/v1/extmodItems', ['request_id' => $badFloatKey], $adminAuth, $badFloatBody), 1700000032);
+		$this->assertSame(500, $bf1->statusCode);
+		$callsAfterBad = $extCalls;
+		$bf2          = $router->handle(new Request('POST', '/v1/extmodItems', ['request_id' => $badFloatKey], $adminAuth, $badFloatBody), 1700000033);
+		$this->assertSame(500, $bf2->statusCode);
+		$this->assertSame($callsAfterBad, $extCalls);
+
+		// 7. Replay fails closed (404) after the extension plugin is disabled/unregistered.
+		$extKey        = '990e8400-e29b-41d4-a716-446655440007';
+		$extBody       = json_encode(['mode' => 'ok'], JSON_THROW_ON_ERROR);
+		$this->assertSame(201, $router->handle(new Request('POST', '/v1/extmodItems', ['request_id' => $extKey], $adminAuth, $extBody), 1700000034)->statusCode);
+		$disabledExtRouter = new Router($repo, new Settings(), new ResourceRegistry(), 'secret-key-0123456789abcdef01234567');
+		$this->assertSame(404, $disabledExtRouter->handle(new Request('POST', '/v1/extmodItems', ['request_id' => $extKey], $adminAuth, $extBody), 1700000035)->statusCode);
 	}
 }

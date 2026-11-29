@@ -127,6 +127,14 @@ msgid "Reject non-HTTPS API requests with 400 FAILED_PRECONDITION."
 msgstr "HTTPS 以外の API リクエストを 400 FAILED_PRECONDITION で拒否します。"
 
 #: lib/Settings.php
+msgid "Trusted Reverse Proxies"
+msgstr "信頼できるリバースプロキシ"
+
+#: lib/Settings.php
+msgid "Comma- or newline-separated IPv4/IPv6 addresses or CIDR blocks trusted to supply X-Forwarded-Proto."
+msgstr "X-Forwarded-Proto の送信元として信頼するカンマまたは改行区切りの IPv4/IPv6 アドレスまたは CIDR ブロック。"
+
+#: lib/Settings.php
 msgid "Max Request Body Size (Bytes)"
 msgstr "最大リクエストボディサイズ (バイト)"
 

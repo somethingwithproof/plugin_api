@@ -452,15 +452,20 @@ final class SqlFilterCompiler {
 
 		$trimmed = trim($value);
 
-		if (preg_match('/^-?(?:0|[1-9][0-9]*)\z/', $trimmed) === 1) {
-			$negative = str_starts_with($trimmed, '-');
-			$digits   = $negative ? substr($trimmed, 1) : $trimmed;
-			$limit    = $negative ? ltrim((string) PHP_INT_MIN, '-') : (string) PHP_INT_MAX;
-			$len      = strlen($digits);
-			$maxLen   = strlen($limit);
+		if (preg_match('/^([+-]?)([0-9]+)\z/', $trimmed, $m) === 1) {
+			$negative = $m[1] === '-';
+			$digits   = ltrim($m[2], '0');
+
+			if ($digits === '') {
+				return 0;
+			}
+
+			$limit  = $negative ? ltrim((string) PHP_INT_MIN, '-') : (string) PHP_INT_MAX;
+			$len    = strlen($digits);
+			$maxLen = strlen($limit);
 
 			if ($len < $maxLen || ($len === $maxLen && $digits <= $limit)) {
-				return (int) $trimmed;
+				return (int) ($negative ? '-' . $digits : $digits);
 			}
 		}
 

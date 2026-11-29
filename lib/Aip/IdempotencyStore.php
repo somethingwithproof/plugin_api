@@ -44,9 +44,19 @@ final class IdempotencyStore {
 	public const DEFAULT_TTL_SECONDS = 86400;
 
 	/**
-	 * Shared JSON nesting depth limit for storing and replaying idempotency responses.
+	 * Shared JSON nesting depth limit for storing, rendering, and replaying idempotency responses.
 	 */
-	public const MAX_JSON_DEPTH = 64;
+	public const MAX_JSON_DEPTH = 512;
+
+	/**
+	 * Internal cache key storing the pre-mutation resource owner ID for post-DELETE ownership replay checks.
+	 */
+	private const META_OWNER_ID = '__api_replay_owner_id';
+
+	/**
+	 * Internal cache marker indicating a mutation committed but its response body could not be serialized.
+	 */
+	private const META_UNSERIALIZABLE = '__api_replay_unserializable';
 
 	/**
 	 * Construct an IdempotencyStore backed by an API repository.
@@ -83,14 +93,22 @@ final class IdempotencyStore {
 	/**
 	 * Compute a deterministic SHA-256 fingerprint of an API mutation request.
 	 *
-	 * @param int                   $userId Authenticated user ID scoping the key.
-	 * @param string                $method HTTP method (POST, PATCH, DELETE).
-	 * @param string                $path   Normalized request path.
-	 * @param array<string, mixed>  $body   Decoded JSON body array.
-	 * @param array<string, string> $query  Effective mutation query parameters (excluding request_id).
+	 * @param int                   $userId  Authenticated user ID scoping the key.
+	 * @param string                $method  HTTP method (POST, PATCH, DELETE).
+	 * @param string                $path    Normalized request path.
+	 * @param array<string, mixed>  $body    Decoded JSON body array.
+	 * @param array<string, string> $query   Effective mutation query parameters (excluding request_id).
+	 * @param string|null           $ifMatch Effective HTTP If-Match precondition header value.
 	 * @return string 64-character lowercase SHA-256 hex digest.
 	 */
-	public static function fingerprint(int $userId, string $method, string $path, array $body, array $query = []): string {
+	public static function fingerprint(
+		int $userId,
+		string $method,
+		string $path,
+		array $body,
+		array $query = [],
+		?string $ifMatch = null,
+	): string {
 		$canonicalBody = self::sortRecursive($body);
 		$payload       = [
 			'u' => $userId,
@@ -102,6 +120,10 @@ final class IdempotencyStore {
 		if ($query !== []) {
 			ksort($query, SORT_STRING);
 			$payload['q'] = $query;
+		}
+
+		if ($ifMatch !== null && trim($ifMatch) !== '') {
+			$payload['im'] = trim($ifMatch);
 		}
 
 		$encoded = json_encode($payload, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
@@ -118,7 +140,7 @@ final class IdempotencyStore {
 	 * @param string $path        Normalized API path.
 	 * @param string $requestHash SHA-256 request fingerprint.
 	 * @param int    $now         Current Unix timestamp.
-	 * @return array{status_code: int, body: array<string, mixed>}|null Cached response on replay, or null if new.
+	 * @return array{status_code: int, body: array<string, mixed>, owner_id: int|null, unserializable: bool}|null Cached response on replay, or null if new.
 	 * @throws ApiException With 409 ABORTED if the same request_id was used with a different user/method/path/payload.
 	 */
 	public function lookup(string $requestId, int $userId, string $method, string $path, string $requestHash, int $now): ?array {
@@ -147,9 +169,17 @@ final class IdempotencyStore {
 			throw ApiException::internal('Corrupted idempotency cache record.');
 		}
 
+		$body           = is_array($decoded) ? self::normalizeAssoc($decoded) : [];
+		$ownerId        = is_int($body[self::META_OWNER_ID] ?? null) ? $body[self::META_OWNER_ID] : null;
+		$unserializable = ($body[self::META_UNSERIALIZABLE] ?? false) === true;
+
+		unset($body[self::META_OWNER_ID], $body[self::META_UNSERIALIZABLE]);
+
 		return [
-			'status_code' => $existing['status_code'],
-			'body'        => is_array($decoded) ? self::normalizeAssoc($decoded) : [],
+			'status_code'    => $existing['status_code'],
+			'body'           => $body,
+			'owner_id'       => $ownerId,
+			'unserializable' => $unserializable,
 		];
 	}
 
@@ -164,6 +194,7 @@ final class IdempotencyStore {
 	 * @param int                  $statusCode   HTTP status code returned by the mutation.
 	 * @param array<string, mixed> $responseBody Response JSON payload.
 	 * @param int                  $now          Current Unix timestamp.
+	 * @param int|null             $ownerId      Optional resource owner user ID preserved for replay ownership checks.
 	 * @return void
 	 */
 	public function record(
@@ -175,9 +206,15 @@ final class IdempotencyStore {
 		int $statusCode,
 		array $responseBody,
 		int $now,
+		?int $ownerId = null,
 	): void {
 		$scopedKey = self::scopedKey($userId, $requestId);
-		$json      = json_encode($responseBody, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES, self::MAX_JSON_DEPTH);
+
+		if ($ownerId !== null) {
+			$responseBody[self::META_OWNER_ID] = $ownerId;
+		}
+
+		$json = json_encode($responseBody, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES, self::MAX_JSON_DEPTH);
 
 		$this->repository->saveIdempotencyRecord(
 			$scopedKey,
@@ -187,6 +224,46 @@ final class IdempotencyStore {
 			$requestHash,
 			$statusCode,
 			$json,
+			$now,
+			$now + $this->ttlSeconds
+		);
+	}
+
+	/**
+	 * Store a committed-but-unserializable sentinel record so retries never re-execute a committed mutation.
+	 *
+	 * @param string   $requestId   Validated UUIDv4 key.
+	 * @param int      $userId      Authenticated user ID.
+	 * @param string   $method      HTTP method.
+	 * @param string   $path        Normalized API path.
+	 * @param string   $requestHash SHA-256 request fingerprint.
+	 * @param int      $now         Current Unix timestamp.
+	 * @param int|null $ownerId     Optional resource owner user ID.
+	 * @return void
+	 */
+	public function recordUnserializableFallback(
+		string $requestId,
+		int $userId,
+		string $method,
+		string $path,
+		string $requestHash,
+		int $now,
+		?int $ownerId = null,
+	): void {
+		$payload = [self::META_UNSERIALIZABLE => true];
+
+		if ($ownerId !== null) {
+			$payload[self::META_OWNER_ID] = $ownerId;
+		}
+
+		$this->repository->saveIdempotencyRecord(
+			self::scopedKey($userId, $requestId),
+			$userId,
+			strtoupper($method),
+			$path,
+			$requestHash,
+			500,
+			json_encode($payload, JSON_THROW_ON_ERROR),
 			$now,
 			$now + $this->ttlSeconds
 		);

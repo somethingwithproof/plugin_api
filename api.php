@@ -48,7 +48,7 @@ if (!api_boot() || !api_plugin_is_enabled('api')) {
 $settings = api_settings();
 
 try {
-	$request  = \Somethingwithproof\Api\Http\Request::fromGlobals($settings->maxBodyBytes);
+	$request  = \Somethingwithproof\Api\Http\Request::fromGlobals($settings->maxBodyBytes, $settings->trustedProxies);
 	$response = api_router()->handle($request);
 } catch (\Somethingwithproof\Api\Aip\ApiException $e) {
 	$response = \Somethingwithproof\Api\Http\Response::fromError($e->errorStatus, $e->headers);

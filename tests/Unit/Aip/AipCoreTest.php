@@ -270,10 +270,10 @@ final class AipCoreTest extends TestCase {
 		$this->assertSame([1000.0, -0.025, 100.0], $expCompiled['params']);
 		$this->assertTrue(SqlFilterCompiler::matchesRecord($expAst, ['total_time' => 1000, 'ratio' => -0.05, 'offset' => 100], ['total_time', 'ratio', 'offset']));
 
-		foreach (['total_time >= 1e', 'total_time >= 1e+', 'total_time >= 1E-foo'] as $badExp) {
+		foreach (['total_time >= 1e', 'total_time >= 1e+', 'total_time >= 1E-foo', 'id > 1e309', 'id < -1e309'] as $badExp) {
 			try {
 				FilterParser::parse($badExp);
-				$this->fail('Expected malformed exponent rejection for ' . $badExp);
+				$this->fail('Expected malformed or non-finite exponent rejection for ' . $badExp);
 			} catch (ApiException $e) {
 				$this->assertSame(400, $e->errorStatus->httpCode);
 			}
@@ -299,13 +299,7 @@ final class AipCoreTest extends TestCase {
 			}
 		}
 
-		// SqlFilterCompiler keeps 64-bit integer equality and ordering exact.
-		$this->assertFalse(SqlFilterCompiler::matchesRecord(FilterParser::parse('id = 9007199254740993'), ['id' => 9007199254740992], ['id']));
-		$this->assertTrue(SqlFilterCompiler::matchesRecord(FilterParser::parse('id = 9007199254740993'), ['id' => 9007199254740993], ['id']));
-		$this->assertTrue(SqlFilterCompiler::matchesRecord(FilterParser::parse('id > 9007199254740992'), ['id' => 9007199254740993], ['id']));
-		$this->assertFalse(SqlFilterCompiler::matchesRecord(FilterParser::parse('id > 9007199254740992'), ['id' => 9007199254740992], ['id']));
-
-		// OrderByParser selects lexical vs numeric comparison once per field and keeps 64-bit ints exact.
+		// OrderByParser selects lexical vs numeric comparison once per field and orders small mixed numbers cleanly.
 		$textDirs   = OrderByParser::parse('label asc', ['label' => 'label']);
 		$textSorted = OrderByParser::sortRecords(
 			[
@@ -318,28 +312,16 @@ final class AipCoreTest extends TestCase {
 		);
 		$this->assertSame(['10', '1x', '2'], array_column($textSorted, 'label'));
 
-		$bigIntSorted = OrderByParser::sortRecords(
-			[
-				['id' => 9007199254740993, 'group' => 'a'],
-				['id' => 9007199254740992, 'group' => 'a'],
-			],
-			OrderByParser::parse('group asc', ['group' => 'group']),
-			'id'
-		);
-		$this->assertSame([9007199254740992, 9007199254740993], array_column($bigIntSorted, 'id'));
-
 		$mixedNumSorted = OrderByParser::sortRecords(
 			[
-				['id' => 1, 'score' => 9007199254740993],
-				['id' => 2, 'score' => 9007199254740992.0],
-				['id' => 3, 'score' => 1.5],
-				['id' => 4, 'score' => null],
+				['id' => 1, 'score' => 2],
+				['id' => 2, 'score' => 1.5],
+				['id' => 3, 'score' => null],
 			],
 			OrderByParser::parse('score asc', ['score' => 'score']),
 			'id'
 		);
-		$this->assertSame([4, 3, 2, 1], array_column($mixedNumSorted, 'id'));
-		$this->assertSame(1, OrderByParser::compareNumbers(9007199254740993, 9007199254740992.0));
+		$this->assertSame([3, 2, 1], array_column($mixedNumSorted, 'id'));
 		$this->assertSame(-1, OrderByParser::compareNumbers(1, 1.5));
 		$this->assertSame(1, OrderByParser::compareNumbers(2, 1.5));
 
@@ -362,5 +344,48 @@ final class AipCoreTest extends TestCase {
 		// Different read_mask produces a different context hash.
 		$otherMaskCtx = PageToken::contextHash('items', '', 'id asc', 'id');
 		$this->assertNotSame($ctx, $otherMaskCtx);
+	}
+
+	/**
+	 * Verify 64-bit integer precision invariants above 2^53 in SqlFilterCompiler and OrderByParser.
+	 *
+	 * @return void
+	 */
+	public function testSixtyFourBitIntegerPrecisionInvariants(): void {
+		if (PHP_INT_SIZE < 8) {
+			$this->markTestSkipped('Requires 64-bit PHP integers.');
+		}
+
+		// SqlFilterCompiler keeps 64-bit integer equality, ordering, and zero-padded strings exact.
+		$this->assertFalse(SqlFilterCompiler::matchesRecord(FilterParser::parse('id = 9007199254740993'), ['id' => 9007199254740992], ['id']));
+		$this->assertFalse(SqlFilterCompiler::matchesRecord(FilterParser::parse('id = 9007199254740992'), ['id' => '09007199254740993'], ['id']));
+		$this->assertTrue(SqlFilterCompiler::matchesRecord(FilterParser::parse('id = 9007199254740993'), ['id' => '09007199254740993'], ['id']));
+		$this->assertTrue(SqlFilterCompiler::matchesRecord(FilterParser::parse('id = 9007199254740993'), ['id' => 9007199254740993], ['id']));
+		$this->assertTrue(SqlFilterCompiler::matchesRecord(FilterParser::parse('id > 9007199254740992'), ['id' => 9007199254740993], ['id']));
+		$this->assertFalse(SqlFilterCompiler::matchesRecord(FilterParser::parse('id > 9007199254740992'), ['id' => 9007199254740992], ['id']));
+
+		// OrderByParser keeps distinct 64-bit integer tie-breakers and mixed int/float comparisons exact.
+		$bigIntSorted = OrderByParser::sortRecords(
+			[
+				['id' => 9007199254740993, 'group' => 'a'],
+				['id' => 9007199254740992, 'group' => 'a'],
+			],
+			OrderByParser::parse('group asc', ['group' => 'group']),
+			'id'
+		);
+		$this->assertSame([9007199254740992, 9007199254740993], array_column($bigIntSorted, 'id'));
+
+		$mixedBigSorted = OrderByParser::sortRecords(
+			[
+				['id' => 1, 'score' => 9007199254740993],
+				['id' => 2, 'score' => 9007199254740992.0],
+				['id' => 3, 'score' => 1.5],
+				['id' => 4, 'score' => null],
+			],
+			OrderByParser::parse('score asc', ['score' => 'score']),
+			'id'
+		);
+		$this->assertSame([4, 3, 2, 1], array_column($mixedBigSorted, 'id'));
+		$this->assertSame(1, OrderByParser::compareNumbers(9007199254740993, 9007199254740992.0));
 	}
 }

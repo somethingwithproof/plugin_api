@@ -127,6 +127,14 @@ msgid "Reject non-HTTPS API requests with 400 FAILED_PRECONDITION."
 msgstr "以 400 FAILED_PRECONDITION 拒絕非 HTTPS 的 API 請求。"
 
 #: lib/Settings.php
+msgid "Trusted Reverse Proxies"
+msgstr "受信任的反向代理"
+
+#: lib/Settings.php
+msgid "Comma- or newline-separated IPv4/IPv6 addresses or CIDR blocks trusted to supply X-Forwarded-Proto."
+msgstr "以逗號或換行符號分隔、受信任可提供 X-Forwarded-Proto 的 IPv4/IPv6 位址或 CIDR 網段。"
+
+#: lib/Settings.php
 msgid "Max Request Body Size (Bytes)"
 msgstr "最大請求主體大小（位元組）"
 
